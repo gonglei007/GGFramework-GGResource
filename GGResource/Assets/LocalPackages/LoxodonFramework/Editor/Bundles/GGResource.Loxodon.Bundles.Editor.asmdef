@@ -1,0 +1,9 @@
+{
+    "name": "GGResource.Loxodon.Bundles.Editor",
+    "references": [
+        "LocalPackages"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ]
+}

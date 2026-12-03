@@ -1,14 +1,20 @@
+using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
+using Loxodon.Framework.Bundles;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEngine;
+using UnityEngine.TestTools;
+using Object = UnityEngine.Object;
 
 namespace GGFramework.GGResource.Tests
 {
     /// <summary>
     /// ResourceSystem 的最小 EditMode 测试。
-    /// 只覆盖不依赖 Init/Loxodon 运行时的“内存态缓存与查询面”，用于锁定既有语义与 P0 类型过滤修复。
-    /// 异步加载分支（含本次 P1 修复）需真机/PlayMode 环境，不在此覆盖。
+    /// 覆盖缓存、资源持有和实际 AssetBundle 加载。
     /// </summary>
     public class ResourceSystemTests
     {
@@ -128,6 +134,163 @@ namespace GGFramework.GGResource.Tests
         }
 
         [Test]
+        public void ListenObject_DeliversOnceToEachWaitingPage()
+        {
+            var calls = new List<string>();
+            sys.ListenObject("atlas", _ => calls.Add("first"));
+            sys.ListenObject("atlas", _ => calls.Add("second"));
+            var atlas = new ResourceObject("shared", "atlas", NewTexture());
+
+            sys.SetObject(sys.Group, ResourceSystem.Tag.UI, atlas);
+            sys.OnObjectLoaded("atlas", atlas);
+
+            CollectionAssert.AreEqual(new[] { "first", "second" }, calls);
+        }
+
+        [Test]
+        public void AcquireObject_KeepsSharedAtlasAliveUntilTheLastPageCloses()
+        {
+            var atlas = new ResourceObject("shared", "atlas", NewTexture());
+            ResourceObject secondPageAtlas = null;
+            IDisposable firstPage = null;
+            firstPage = sys.AcquireObject(ResourceSystem.Tag.UI, "atlas", _ => firstPage.Dispose());
+            using var secondPage = sys.AcquireObject(ResourceSystem.Tag.UI, "atlas", resource => secondPageAtlas = resource);
+
+            sys.SetObject(sys.Group, ResourceSystem.Tag.UI, atlas);
+
+            Assert.AreSame(atlas, secondPageAtlas);
+            Assert.AreEqual(1, atlas.refCount);
+            sys.DestroyObject(ResourceSystem.Tag.UI, "atlas");
+            Assert.IsTrue(atlas.assetObject != null, "Legacy release must not consume another page's handle.");
+            secondPage.Dispose();
+            Assert.IsTrue(atlas.assetObject == null);
+            Assert.IsNull(sys.GetObject(ResourceSystem.Tag.UI, "atlas"));
+        }
+
+        [Test]
+        public void AcquireObject_CancelsPendingPageAndDoesNotReleaseReplacement()
+        {
+            const string group = "ui-room";
+            var oldAtlas = new ResourceObject("shared", "atlas", NewTexture());
+            var newAtlas = new ResourceObject("shared", "atlas", NewTexture());
+            var calls = new List<ResourceObject>();
+            var cancelled = sys.AcquireObject(ResourceSystem.Tag.UI, "atlas", calls.Add);
+            cancelled.Dispose();
+            using var oldPage = sys.AcquireObject(ResourceSystem.Tag.UI, "atlas", calls.Add);
+            sys.SetObject(sys.Group, ResourceSystem.Tag.UI, oldAtlas);
+
+            sys.ClearObjects(group);
+            Assert.IsTrue(oldAtlas.assetObject != null, "Clearing another group must leave this one live.");
+            sys.ClearResources();
+            using var newPage = sys.AcquireObject(ResourceSystem.Tag.UI, "atlas", calls.Add);
+            sys.SetObject(sys.Group, ResourceSystem.Tag.UI, newAtlas);
+            oldPage.Dispose();
+
+            CollectionAssert.AreEqual(new[] { oldAtlas, newAtlas }, calls);
+            Assert.AreEqual(1, newAtlas.refCount);
+            Assert.AreSame(newAtlas, sys.GetObject(ResourceSystem.Tag.UI, "atlas"));
+            Assert.IsTrue(newAtlas.assetObject != null);
+        }
+
+        [Test]
+        public void ClearResources_DropsOldWaitersWithoutDroppingNewWaiters()
+        {
+            int oldCalls = 0;
+            int newCalls = 0;
+            using var oldPage = sys.AcquireObject(ResourceSystem.Tag.UI, "atlas", _ => oldCalls++);
+            sys.ClearResources();
+            using var newPage = sys.AcquireObject(ResourceSystem.Tag.UI, "atlas", _ => newCalls++);
+
+            sys.SetObject(sys.Group, ResourceSystem.Tag.UI, new ResourceObject("shared", "atlas", NewTexture()));
+
+            Assert.AreEqual(0, oldCalls);
+            Assert.AreEqual(1, newCalls);
+        }
+
+        [UnityTest]
+        public IEnumerator NamedLoadsAndReloadUseRealAssetBundle()
+        {
+            const string bundle = "resource-lifetime";
+            string fixture = "GGResourceTest_" + Guid.NewGuid().ToString("N");
+            string fixtureAssets = "Assets/" + fixture;
+            string output = System.IO.Path.GetFullPath("Library/" + fixture);
+            Directory.CreateDirectory(output);
+            bool restoreSimulation = SimulationSetting.IsSimulationMode;
+            if (restoreSimulation) SimulationSetting.IsSimulationMode = false;
+            bool previousOptionsEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var previousOptions = EditorSettings.enterPlayModeOptions;
+            try
+            {
+                Assert.IsNotEmpty(AssetDatabase.CreateFolder("Assets", fixture));
+                string[] assetPaths = { fixtureAssets + "/first.txt", fixtureAssets + "/second.txt",
+                    fixtureAssets + "/third.txt" };
+                foreach (string path in assetPaths)
+                {
+                    File.WriteAllText(path, path);
+                    AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport);
+                }
+                var build = new AssetBundleBuild { assetBundleName = bundle, assetNames = assetPaths };
+                var built = BuildPipeline.BuildAssetBundles(output, new[] { build },
+                    BuildAssetBundleOptions.UncompressedAssetBundle, EditorUserBuildSettings.activeBuildTarget);
+                Assert.IsNotNull(built);
+                var info = new BundleInfo(bundle, "", built.GetAssetBundleHash(bundle), 0,
+                    new FileInfo(System.IO.Path.Combine(output, bundle)).Length, bundle, assetPaths);
+                var manifest = new BundleManifest(new List<BundleInfo> { info }, "1");
+                var loader = new FileAsyncBundleLoaderBuilder(new Uri(output + System.IO.Path.DirectorySeparatorChar));
+                // Loxodon drives the real AssetBundle requests with runtime coroutines.
+                EditorSettings.enterPlayModeOptionsEnabled = true;
+                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload | EnterPlayModeOptions.DisableSceneReload;
+                yield return new EnterPlayMode(false);
+                using (var manager = new BundleManager(manifest, loader))
+                {
+                    var resources = new BundleResources(new GMappingPathInfoParser(manifest), manager);
+                    typeof(ResourceSystem).GetField("resources", BindingFlags.NonPublic | BindingFlags.Instance)
+                        .SetValue(sys, resources);
+
+                    yield return LoadBatch(bundle, "first", "second");
+                    ResourceObject first = sys.GetObject(ResourceSystem.Tag.UI, "first");
+                    Assert.That(first?.assetObject, Is.Not.Null);
+                    Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "second")?.assetObject, Is.Not.Null);
+                    Assert.That(sys.GetAssets<TextAsset>(ResourceSystem.Tag.UI, bundle), Has.Length.EqualTo(2));
+
+                    yield return LoadBatch(bundle, (string)null);
+                    Assert.That(sys.GetAssets<TextAsset>(ResourceSystem.Tag.UI, bundle), Has.Length.EqualTo(3));
+
+                    sys.ClearResources();
+                    Assert.That(sys.GetAssets<TextAsset>(ResourceSystem.Tag.UI, bundle), Is.Null);
+                    yield return LoadBatch(bundle, "first", "second");
+                    Assert.That(sys.GetAssets<TextAsset>(ResourceSystem.Tag.UI, bundle), Has.Length.EqualTo(2));
+                    Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "first"), Is.Not.SameAs(first));
+                    Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "first")?.assetObject, Is.Not.Null);
+                    sys.ClearResources();
+                }
+                yield return new ExitPlayMode();
+            }
+            finally
+            {
+                EditorSettings.enterPlayModeOptions = previousOptions;
+                EditorSettings.enterPlayModeOptionsEnabled = previousOptionsEnabled;
+                if (restoreSimulation) SimulationSetting.IsSimulationMode = true;
+                AssetDatabase.DeleteAsset(fixtureAssets);
+                Directory.Delete(output, true);
+            }
+        }
+
+        private IEnumerator LoadBatch(string bundle, params string[] names)
+        {
+            sys.Reset();
+            foreach (string name in names)
+            {
+                sys.AddResourceItem(new ResourceItem(name, ResourceSystem.Tag.UI, bundle, 0));
+            }
+            bool completed = false;
+            sys.StartLoading(null, _ => completed = true);
+            double deadline = EditorApplication.timeSinceStartup + 15;
+            while (!completed && EditorApplication.timeSinceStartup < deadline) yield return null;
+            Assert.IsTrue(completed, "The resource loading batch must complete.");
+        }
+
+        [Test]
         public void GetAssets_UnknownBundle_ReturnsNull()
         {
             Assert.IsNull(sys.GetAssets<Texture2D>(ResourceSystem.Tag.Model, "no-such-bundle"));
@@ -136,15 +299,10 @@ namespace GGFramework.GGResource.Tests
         [Test]
         public void GetAssets_FiltersByAssetType()
         {
-            // 反射注入私有 assetsInBundle，构造一个含混合类型的 bundle 清单。
-            FieldInfo field = typeof(ResourceSystem).GetField("assetsInBundle", BindingFlags.NonPublic | BindingFlags.Instance);
-            Assert.IsNotNull(field, "未找到私有字段 assetsInBundle");
-            Dictionary<string, List<string>> assetsInBundle = (Dictionary<string, List<string>>)field.GetValue(sys);
-            assetsInBundle["mixed"] = new List<string> { "tex1", "go1", "tex2" };
-
             sys.SetObject(sys.Group, ResourceSystem.Tag.Model, new ResourceObject("mixed", "tex1", NewTexture()));
             sys.SetObject(sys.Group, ResourceSystem.Tag.Model, new ResourceObject("mixed", "go1", NewGameObject()));
             sys.SetObject(sys.Group, ResourceSystem.Tag.Model, new ResourceObject("mixed", "tex2", NewTexture()));
+            sys.SetObject(sys.Group, ResourceSystem.Tag.Model, new ResourceObject("other", "tex3", NewTexture()));
 
             // 锁定 P0 修复：按 `is T` 精确过滤，而非强制转换。
             ResourceObject[] textures = sys.GetAssets<Texture2D>(ResourceSystem.Tag.Model, "mixed");

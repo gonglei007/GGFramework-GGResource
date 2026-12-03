@@ -219,10 +219,10 @@ rs.onResourceLoaded     = (ResourceItem item) =>
 ## 7. 资源缓存
 
 - 缓存容器：`resourceBuffer`（`Dictionary<string /*group-tag*/, Dictionary<string /*assetName*/, ResourceObject>>`）。
-- 写入：`SetObject(group, Tag, ResourceObject)` → 通过 `GetResourceTable` 获取对应表，`resourceBuffer[key][assetName] = obj`，随后触发 `OnObjectLoaded`。
+- 写入：`SetObject(group, Tag, ResourceObject)` 更新对应缓存，并通知在该组、Tag 和资源名下等待的调用方。
 - 读取：`GetObject(Tag, name)`，取 `GetResourceTable(this.Group, tag)` 中缓存；未命中返回 `null`。
 - 按 Bundle 过滤：`GetAssets<T>(Tag, bundleName)` 返回该 Bundle 下、类型匹配 `T` 的资源数组。
-- 释放：`DestroyObject(Tag, name)` 会对 `obj.assetObject` 执行 `Destroy` 并从表移除；`ClearObjects(group)` / `ClearResources()` 当前为占位（待实现释放策略）。
+- 释放：`Retain` 和 `DestroyObject` 仍可按名称配对。资源在最后一份引用释放后从缓存中移除。`ClearObjects(group)` / `ClearResources()` 会强制清理缓存和加载记录，调用前应结束该组资源的使用。
 
 ```csharp
 ResourceObject cached = rs.GetObject(ResourceSystem.Tag.UI, "UI_MainPanel");
@@ -245,14 +245,25 @@ public void ListenObject(string name, Action<ResourceObject> callback)
 
 1. 先查 `GetObject(Tag.UI, name)`（注意：监听默认查 `Tag.UI` 组）。
 2. 若已缓存 → **立即回调** `callback(resObject)`。
-3. 若未缓存 → 把 `callback` 存入 `loadListeners[name]`；
-   当该对象稍后通过 `SetObject` 写入缓存时，`OnObjectLoaded(name, obj)` 会取出并调用该回调。
+3. 若未缓存 → 等待该资源就绪。同一资源的多个调用方各收到一次回调。
 
 ```csharp
 rs.ListenObject("UI_MainPanel", (ResourceObject ro) =>
 {
     if (ro != null) GameObject.Instantiate(ro.assetObject);
 });
+```
+
+页面同时需要等待和持有图集时，可以用 `AcquireObject` 返回的句柄管理本页引用。已缓存的资源会立即回调。页面关闭时调用 `Dispose()`，即可取消仍在等待的回调或释放已经持有的图集。
+
+```csharp
+IDisposable atlas = rs.AcquireObject(ResourceSystem.Tag.UI, "SharedAtlas", resource =>
+{
+    // 将 resource.assetObject 绑定到本页。
+});
+
+// 页面关闭时。
+atlas.Dispose();
 ```
 
 ---
@@ -336,14 +347,15 @@ public GBundleBuilder(Uri baseUri, bool useCache, IStreamDecryptor decryptor)
 | `void ReorderDownloadListByBundleName(string bundleName)` | 按 Bundle 名把对应未加载项提到加载队列队首 |
 | `string GetKeyByGroupTag(string group, Tag tag)` | 生成缓存桶键 `"{group}-{tag}"` |
 | `Dictionary<string, ResourceObject> GetResourceTable(string group, Tag tag)` | 获取（不存在则创建）某组某 Tag 的资源表 |
-| `void SetObject(string group, Tag tag, ResourceObject resourceObject)` | 写入缓存并触发 `OnObjectLoaded` |
+| `void SetObject(string group, Tag tag, ResourceObject resourceObject)` | 写入缓存并通知对应组、Tag 和资源名的等待者 |
 | `ResourceObject GetObject(Tag tag, string name)` | 从当前 `Group` 下该 Tag 表中取缓存对象；未命中返回 null |
 | `ResourceObject[] GetAssets<T>(Tag tag, string bundleName)` | 获取某 Bundle 下类型匹配 `T` 的资源数组 |
-| `void ListenObject(string name, Action<ResourceObject> callback)` | 监听对象就绪回调（已缓存立即回调，否则登记待 `OnObjectLoaded` 触发）|
-| `void OnObjectLoaded(string name, ResourceObject obj)` | 触发该对象名对应的监听回调 |
-| `void DestroyObject(Tag tag, string name)` | 销毁缓存对象实例并从表移除 |
-| `void ClearObjects(string group)` | 清理某组资源（当前为占位实现）|
-| `void ClearResources()` | 清理当前 stage 资源（当前为占位实现）|
+| `void ListenObject(string name, Action<ResourceObject> callback)` | 一次性监听当前组 UI 资源就绪 |
+| `IDisposable AcquireObject(Tag tag, string name, Action<ResourceObject> callback)` | 等待并持有资源，释放句柄可取消等待或释放引用 |
+| `void OnObjectLoaded(string name, ResourceObject obj)` | 通知当前组该名称的 UI 等待者 |
+| `void DestroyObject(Tag tag, string name)` | 释放一份按名称获取的引用，引用归零时移除资源 |
+| `void ClearObjects(string group)` | 强制清理指定组的缓存和等待 |
+| `void ClearResources()` | 强制清理当前组的缓存和等待 |
 | `void FixShaders(IProgressResult<float, IBundle> br)` | 编辑器（Win/OSX Editor）下刷新材质 shader，防止编辑器 shader 异常 |
 
 ### 11.5 数据模型

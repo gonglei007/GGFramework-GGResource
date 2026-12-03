@@ -71,8 +71,9 @@ public class ResourceSystem : Singleton<ResourceSystem>
     private List<ResourceItem> loadingList = new List<ResourceItem>();
 
     private Dictionary<string, Dictionary<string, ResourceObject>> resourceBuffer = new Dictionary<string, Dictionary<string, ResourceObject>>();
-    private Dictionary<string, List<string>> assetsInBundle = new Dictionary<string, List<string>>();
-    private Dictionary<string, Action<ResourceObject>> loadListeners = new Dictionary<string, Action<ResourceObject>>();
+    private readonly HashSet<(string Group, Tag Tag, string Bundle)> completeBundles = new();
+    private readonly Dictionary<string, int> groupRevisions = new();
+    private readonly Dictionary<(string Group, Tag Tag, string Name), List<ResourceWaiter>> loadListeners = new();
     private Dictionary<string, string> assetBundleMap = new Dictionary<string, string>(1000);
 
     private int loadNumber = 0;
@@ -204,19 +205,14 @@ public class ResourceSystem : Singleton<ResourceSystem>
     }
 
     public ResourceObject[] GetAssets<T>(Tag tag, string bundleName) {
-        if (!assetsInBundle.ContainsKey(bundleName)) {
-            return null;
-        }
-
-        List<ResourceObject> assetListByType = new List<ResourceObject>();
-        List<string> assetList = assetsInBundle[bundleName];
-        foreach (string asset in assetList) {
-            ResourceObject resourceObject = GetObject(tag, asset);
-            if (resourceObject != null && resourceObject.assetObject is T) {
-                assetListByType.Add(resourceObject);
+        List<ResourceObject> matches = null;
+        foreach (ResourceObject resource in GetResourceTable(Group, tag).Values) {
+            if (resource != null && resource.bundleName == bundleName && resource.assetObject != null) {
+                matches ??= new List<ResourceObject>();
+                if (resource.assetObject is T) matches.Add(resource);
             }
         }
-        return assetListByType.ToArray();
+        return matches?.ToArray();
     }
 
     //public void DoLoading() {
@@ -341,6 +337,10 @@ public class ResourceSystem : Singleton<ResourceSystem>
 
     public void DoLoading()
     {
+        var batch = loadingList;
+        string batchGroup = Group;
+        int revision = GetGroupRevision(batchGroup);
+        bool IsCurrentBatch() => ReferenceEquals(batch, loadingList) && GetGroupRevision(batchGroup) == revision;
         this.loadNumber = 0;
         // P1 修复：loadTotal 此前取 p0ResourceSet.Count（仅 0 优先级资源），而 loadNumber 对每个完成资源自增，
         // 存在非 p0 资源时进度会出现 loadNumber>loadTotal 或提前到顶。改为取本轮实际入队数量，与 loadNumber 语义对齐。
@@ -352,21 +352,26 @@ public class ResourceSystem : Singleton<ResourceSystem>
             // 测试
             () => {
                 //return loadingQueue != null && loadingQueue.Count > 0;
-                return loadingList != null && loadingList.Count > 0;
+                return IsCurrentBatch() && batch.Count > 0;
             },
             // 执行
             (Action<Exception> callback) => {
-                ResourceItem resourceItem = loadingList[0];
-                loadingList.RemoveAt(0);
+                ResourceItem resourceItem = batch[0];
+                batch.RemoveAt(0);
                 if (resourceItem != null)
                 //ResourceItem resourceItem;
                 //if (loadingQueue.TryDequeue(out resourceItem))
                 {
                     Action onLoadFinish = () =>
                     {
+                        resourceItem.loading = false;
+                        if (!IsCurrentBatch())
+                        {
+                            callback(null);
+                            return;
+                        }
                         this.loadNumber++;
                         resourceCount--;
-                        resourceItem.loading = false;
                         if (p0ResourceSet.Count > 0)
                         {
                             if (p0ResourceSet.Contains(resourceItem))
@@ -382,7 +387,7 @@ public class ResourceSystem : Singleton<ResourceSystem>
                                 }
                             }
                         }
-                        if (resourceCount <= 0)
+                        if (resourceCount <= 0 && IsCurrentBatch())
                         {
                             isAllResourceLoaded = true;
                             if (this.onAllResourceLoaded != null)
@@ -402,7 +407,7 @@ public class ResourceSystem : Singleton<ResourceSystem>
                             this.onResourceLoaded(loadedResourceItem);
                         }
                     };
-                    LoadFromBundleAsync(resourceItem, onAssetLoaded, onLoadFinish);
+                    LoadFromBundleAsync(resourceItem, batchGroup, IsCurrentBatch, onAssetLoaded, onLoadFinish);
                     //TODO: 检查是否已经加载过资源，如果加载过，跳过。
                     //if (resourceItem.name != null)
                     //{
@@ -436,32 +441,57 @@ public class ResourceSystem : Singleton<ResourceSystem>
     /**
      * 用于分组加载的封装。
      */
-    private void LoadFromBundleAsync(ResourceItem resourceItem, Action<ResourceItem> onLoaded, Action callback)
+    private int GetGroupRevision(string resourceGroup) =>
+        groupRevisions.TryGetValue(resourceGroup, out int revision) ? revision : 0;
+
+    private void LoadFromBundleAsync(ResourceItem resourceItem, string resourceGroup, Func<bool> isCurrent,
+        Action<ResourceItem> onLoaded, Action callback)
     {
-        Debug.LogFormat("准备加载bundle: ({0}-{1})", resourceItem.name, resourceItem.path);
-        if (assetsInBundle.ContainsKey(resourceItem.path))
+        string bundle = resourceItem.path;
+        string assetName = resourceItem.name;
+        Tag tag = resourceItem.tag;
+        var bundleKey = (resourceGroup, tag, bundle);
+        var table = GetResourceTable(resourceGroup, tag);
+        if (assetName == null ? completeBundles.Contains(bundleKey) :
+            table.TryGetValue(assetName, out var cached) && cached != null &&
+                cached.bundleName == bundle && cached.assetObject != null)
         {
-            Debug.LogWarningFormat("此bundle已经加载过，不需要重复加载了");
-            if (callback != null)
-            {
-                callback();
-            }
+            callback();
             return;
         }
+
         resourceItem.loading = true;
-        LoadBundleAssetsAsync(resourceItem.path, resourceItem.name, (UnityEngine.Object prefab) => {
-            resourceItem.name = Loxodon.Framework.Bundles.Path.GetFileNameWithoutExtension(prefab.name);
-            resourceItem.prefab = prefab;
-            if (!assetsInBundle.ContainsKey(resourceItem.path)) {
-                assetsInBundle[resourceItem.path] = new List<string>();
-            }
-            assetsInBundle[resourceItem.path].Add(resourceItem.name);
-            SetObject(this.Group, resourceItem.tag, new ResourceObject(resourceItem.path, resourceItem.name, resourceItem.prefab));
-            if (onLoaded != null)
+        var loaded = assetName == null ? new List<ResourceObject>() : null;
+        ReadBundleAssetsAsync(bundle, assetName, prefab =>
+        {
+            if (!isCurrent() || prefab == null) return;
+            string name = Loxodon.Framework.Bundles.Path.GetFileNameWithoutExtension(prefab.name);
+            if (!table.TryGetValue(name, out var resource) || resource?.bundleName != bundle ||
+                resource.assetObject != prefab)
             {
-                onLoaded(resourceItem);
+                resource = new ResourceObject(bundle, name, prefab);
+                SetObject(resourceGroup, tag, resource);
             }
-        }, callback, false);
+            loaded?.Add(resource);
+            resourceItem.prefab = prefab;
+            // Keep the request selector intact so a later batch can reuse the same item.
+            var notification = assetName == name ? resourceItem : new ResourceItem(name, tag, bundle, resourceItem.priority)
+            {
+                prefab = prefab,
+                loading = true,
+                onLoaded = resourceItem.onLoaded
+            };
+            if (isCurrent()) onLoaded?.Invoke(notification);
+        }, succeeded =>
+        {
+            if (succeeded && loaded != null && isCurrent() && loaded.Count > 0 &&
+                loaded.TrueForAll(resource => table.TryGetValue(resource.assetName, out var current) &&
+                    ReferenceEquals(resource, current) && resource.assetObject != null))
+            {
+                completeBundles.Add(bundleKey);
+            }
+            callback();
+        });
     }
 
 
@@ -493,16 +523,12 @@ public class ResourceSystem : Singleton<ResourceSystem>
             return;
         }
         Dictionary<string, ResourceObject> resourceTable = GetResourceTable(group, tag);
-        if (resourceTable.ContainsKey(resourceObject.assetName)) {
-            ResourceObject oldObj = resourceTable[resourceObject.assetName];
-            if (oldObj != null) {
-                //TODO: GL - 如何释放资源？
-                //Resources.UnloadAsset(oldObj);
-                //Destroy(oldObj);
-            }
+        if (resourceTable.TryGetValue(resourceObject.assetName, out var previous) &&
+            previous != null && !ReferenceEquals(previous, resourceObject)) {
+            completeBundles.Remove((group, tag, previous.bundleName));
         }
         resourceTable[resourceObject.assetName] = resourceObject;
-        OnObjectLoaded(resourceObject.assetName, resourceObject);
+        NotifyWaiters((group, tag, resourceObject.assetName), resourceObject);
     }
 
     public ResourceObject GetObject(Tag tag, string name) {
@@ -514,24 +540,121 @@ public class ResourceSystem : Singleton<ResourceSystem>
         return null;
     }
 
-    public void ListenObject(string name, Action<ResourceObject> callback)
+    private sealed class ResourceWaiter : IDisposable
     {
-        ResourceObject resObject = GetObject(Tag.UI, name);
-        if (resObject != null)
+        public Action<ResourceObject> Callback;
+        public Action Release;
+        public bool RetainsResource;
+
+        public void Dispose()
         {
-            if (callback != null) {
-                callback(resObject);
-            }
-        }
-        else {
-            loadListeners[name] = callback;
+            Callback = null;
+            Action release = Release;
+            Release = null;
+            release?.Invoke();
         }
     }
 
-    public void OnObjectLoaded(string name, ResourceObject obj) {
-        if (loadListeners.ContainsKey(name) && loadListeners[name] != null) {
-            loadListeners[name](obj);
+    public void ListenObject(string name, Action<ResourceObject> callback)
+    {
+        if (callback != null) Subscribe((Group, Tag.UI, name), callback, false);
+    }
+
+    /// <summary>
+    /// Waits for and retains the named resource in the current group. Dispose the returned handle
+    /// to cancel an outstanding wait or release that specific resource. A cache hit calls back inline.
+    /// </summary>
+    public IDisposable AcquireObject(Tag tag, string name, Action<ResourceObject> callback)
+    {
+        if (callback == null) throw new ArgumentNullException(nameof(callback));
+        return Subscribe((Group, tag, name), callback, true);
+    }
+
+    private ResourceWaiter Subscribe((string Group, Tag Tag, string Name) key,
+        Action<ResourceObject> callback, bool retainsResource)
+    {
+        var waiter = new ResourceWaiter { Callback = callback, RetainsResource = retainsResource };
+        if (GetResourceTable(key.Group, key.Tag).TryGetValue(key.Name, out var resource) &&
+            resource != null && resource.assetObject != null)
+        {
+            BindWaiter(key, waiter, resource);
+            waiter.Callback = null;
+            try { callback(resource); }
+            catch { waiter.Dispose(); throw; }
         }
+        else
+        {
+            if (!loadListeners.TryGetValue(key, out var waiters))
+            {
+                waiters = new List<ResourceWaiter>();
+                loadListeners.Add(key, waiters);
+            }
+            waiters.Add(waiter);
+            waiter.Release = () =>
+            {
+                waiters.Remove(waiter);
+                if (waiters.Count == 0) loadListeners.Remove(key);
+            };
+        }
+        return waiter;
+    }
+
+    public void OnObjectLoaded(string name, ResourceObject obj) {
+        NotifyWaiters((Group, Tag.UI, name), obj);
+    }
+
+    private void NotifyWaiters((string Group, Tag Tag, string Name) key, ResourceObject resource)
+    {
+        if (resource == null || resource.assetObject == null || !loadListeners.Remove(key, out var waiters))
+            return;
+
+        // Reserve all references before any callback can close a page and release its own.
+        int revision = GetGroupRevision(key.Group);
+        foreach (var waiter in waiters) BindWaiter(key, waiter, resource);
+        foreach (var waiter in waiters)
+        {
+            if (GetGroupRevision(key.Group) != revision)
+            {
+                waiter.Dispose();
+                continue;
+            }
+            Action<ResourceObject> callback = waiter.Callback;
+            waiter.Callback = null;
+            try { callback?.Invoke(resource); }
+            catch (Exception error)
+            {
+                waiter.Dispose();
+                Debug.LogException(error);
+            }
+        }
+    }
+
+    private void BindWaiter((string Group, Tag Tag, string Name) key, ResourceWaiter waiter, ResourceObject resource)
+    {
+        waiter.Release = null;
+        if (!waiter.RetainsResource) return;
+        resource.refCount++;
+        resource.handleCount++;
+        waiter.Release = () =>
+        {
+            resource.handleCount--;
+            resource.refCount--;
+            if (resource.refCount == 0) ReleaseResource(key.Group, key.Tag, key.Name, resource);
+        };
+    }
+
+    private void ReleaseResource(string group, Tag tag, string name, ResourceObject resource)
+    {
+        if (resource.released) return;
+        resource.released = true;
+        var table = GetResourceTable(group, tag);
+        if (table.TryGetValue(name, out var current) && ReferenceEquals(current, resource))
+        {
+            table.Remove(name);
+            completeBundles.Remove((group, tag, resource.bundleName));
+        }
+        else if (current != null && current.assetObject == resource.assetObject) return;
+        DestroyAsset(resource.assetObject);
     }
 
     /// <summary>
@@ -552,25 +675,10 @@ public class ResourceSystem : Singleton<ResourceSystem>
     /// 这样被多处持有的共享 asset 不会在仍被使用时被提前销毁。
     /// </summary>
     public void DestroyObject(Tag tag, string name) {
-        string key = GetKeyByGroupTag(this.Group, tag);
-        if (!resourceBuffer.ContainsKey(key)) {
-            return;
-        }
-        Dictionary<string, ResourceObject> resourceTable = resourceBuffer[key];
-        if (resourceTable.ContainsKey(name))
-        {
-            ResourceObject obj = resourceTable[name];
-            if (obj != null)
-            {
-                if (obj.refCount > 0) {
-                    obj.refCount--;
-                }
-                if (obj.refCount == 0) {
-                    DestroyAsset(obj.assetObject);
-                    resourceTable.Remove(name);
-                }
-            }
-        }
+        var resource = GetObject(tag, name);
+        if (resource == null) return;
+        if (resource.refCount > resource.handleCount) resource.refCount--;
+        if (resource.refCount == 0) ReleaseResource(Group, tag, name, resource);
     }
 
     /// <summary>
@@ -581,6 +689,9 @@ public class ResourceSystem : Singleton<ResourceSystem>
         if (asset == null) {
             return;
         }
+#if UNITY_EDITOR
+        if (UnityEditor.AssetDatabase.Contains(asset)) return;
+#endif
         if (Application.isPlaying) {
             Destroy(asset);
         } else {
@@ -590,26 +701,40 @@ public class ResourceSystem : Singleton<ResourceSystem>
 
     /// <summary>
     /// 硬卸载指定 group 下缓存的所有资源对象并清空其表（显式 teardown，忽略 refCount）。
-    /// 调用方需确保该组内没有对象仍在使用。先快照 keys，避免遍历 resourceBuffer.Keys 时修改字典抛 InvalidOperationException。
+    /// 调用方需确保该组内没有对象仍在使用。该组未完成的加载和等待不再发布结果。
     /// </summary>
     public void ClearObjects(string group) {
-        List<string> keys = new List<string>(resourceBuffer.Keys);
-        foreach (string key in keys) {
-            string[] keyItems = key.Split('-');
-            if (keyItems.Length > 0) {
-                if (keyItems[0] == group) {
-                    Dictionary<string, ResourceObject> resourceTable = resourceBuffer[key];
-                    if (resourceTable == null) {
-                        continue;
-                    }
-                    foreach (ResourceObject obj in resourceTable.Values) {
-                        if (obj != null) {
-                            DestroyAsset(obj.assetObject);
-                        }
-                    }
-                    resourceTable.Clear();
-                }
+        if (group == null) return;
+        groupRevisions[group] = GetGroupRevision(group) + 1;
+        if (group == Group)
+        {
+            loadingList.Clear();
+            isHighResourceLoaded = false;
+            isAllResourceLoaded = false;
+        }
+        completeBundles.RemoveWhere(bundle => bundle.Group == group);
+        foreach (var key in new List<(string Group, Tag Tag, string Name)>(loadListeners.Keys))
+        {
+            if (key.Group != group || !loadListeners.Remove(key, out var waiters)) continue;
+            foreach (var waiter in waiters)
+            {
+                waiter.Release = null;
+                waiter.Dispose();
             }
+        }
+
+        var released = new List<ResourceObject>();
+        foreach (Tag tag in Enum.GetValues(typeof(Tag)))
+        {
+            if (!resourceBuffer.TryGetValue(GetKeyByGroupTag(group, tag), out var table)) continue;
+            released.AddRange(table.Values);
+            table.Clear();
+        }
+        foreach (var resource in released)
+        {
+            if (resource == null || resource.released) continue;
+            resource.released = true;
+            DestroyAsset(resource.assetObject);
         }
     }
 
@@ -660,9 +785,6 @@ public class ResourceSystem : Singleton<ResourceSystem>
 
     public void AddResourceItem(ResourceItem resourceItem) {
         resourceList.Add(resourceItem);
-        if (resourceItem.priority == 0) {
-            p0ResourceSet.Add(resourceItem);
-        }
     }
 
     /// <summary>
@@ -676,16 +798,15 @@ public class ResourceSystem : Singleton<ResourceSystem>
     public void StartLoading(Action<Exception> onHighResourceLoaded, Action<Exception> onAllResourceLoaded) {
         this.onHighResourceLoaded = onHighResourceLoaded;
         this.onAllResourceLoaded = onAllResourceLoaded;
-        // 找出优先级大于等于0的资源。
-        List<ResourceItem> sortResourceList = resourceList.FindAll(FindLoadingResource);
-        // 根据优先级排序。
-        sortResourceList.Sort(CompareResourcePriority);
-        // 将资源加入加载队列。
-        foreach(ResourceItem resourceItem in sortResourceList) {
-            //loadingQueue.Enqueue(resourceItem);
-            loadingList.Add(resourceItem);
+        isHighResourceLoaded = false;
+        isAllResourceLoaded = false;
+        loadingList = resourceList.FindAll(FindLoadingResource);
+        loadingList.Sort(CompareResourcePriority);
+        p0ResourceSet.Clear();
+        foreach (var item in loadingList)
+        {
+            if (item.priority == 0) p0ResourceSet.Add(item);
         }
-        // 开始加载
         DoLoading();
     }
 
@@ -737,6 +858,20 @@ public class ResourceSystem : Singleton<ResourceSystem>
 
     public void LoadBundleAssetsAsync(string bundleName, string assetName, System.Action<UnityEngine.Object> onLoaded, System.Action onFinish, bool unload = true)
     {
+        ReadBundleAssetsAsync(bundleName, assetName, onLoaded, _ => onFinish?.Invoke());
+    }
+
+    private void ReadBundleAssetsAsync(string bundleName, string assetName, Action<UnityEngine.Object> onLoaded,
+        Action<bool> onFinish)
+    {
+        bool finished = false;
+        void Complete(bool succeeded)
+        {
+            if (finished) return;
+            finished = true;
+            onFinish(succeeded);
+        }
+
         Debug.Log("LoadBundleAssetsAsync bundleName: " + bundleName + ", asset:" + assetName);
         string[] assetList = null;
         IProgressResult<float, UnityEngine.Object[]> result = null;
@@ -757,6 +892,7 @@ public class ResourceSystem : Singleton<ResourceSystem>
             });
             result.Callbackable().OnCallback((r) =>
             {
+                bool succeeded = false;
                 try
                 {
                     if (r.Exception != null) {
@@ -766,18 +902,16 @@ public class ResourceSystem : Singleton<ResourceSystem>
                     //Debug.LogWarningFormat("--->b-{0};a-{1}", bundleName, assetName);
                     foreach (UnityEngine.Object template in r.Result)
                     {
-                        onLoaded(template);
+                        onLoaded?.Invoke(template);
                     }
-                    if (onFinish != null)
-                    {
-                        onFinish();
-                    }
+                    succeeded = true;
                 }
                 catch (System.Exception e)
                 {
                     Debug.LogErrorFormat("LoadBundleAssetsAsync bundleName: " + bundleName + ", asset:" + assetName
                         + ", Load failure.Error:{0}", e);
                 }
+                Complete(succeeded);
             });
         }
         else
@@ -805,6 +939,7 @@ public class ResourceSystem : Singleton<ResourceSystem>
                     {
                         IProgressResult<float, UnityEngine.Object> assetResult = br.Result.LoadAssetAsync<UnityEngine.Object>(assetName);
                         assetResult.Callbackable().OnCallback((ar) => {
+                            bool succeeded = false;
                             try
                             {
                                 if (ar.Exception != null)
@@ -815,24 +950,20 @@ public class ResourceSystem : Singleton<ResourceSystem>
                                 {
                                     onLoaded(ar.Result);
                                 }
+                                succeeded = ar.Result != null;
                             }
                             catch (System.Exception e)
                             {
                                 Debug.LogErrorFormat("LoadBundleAssetsAsync bundleName: {0}, asset:{1}, load asset failure. Error:{2}", bundleName, assetName, e);
                             }
-                            finally
-                            {
-                                if (onFinish != null)
-                                {
-                                    onFinish();
-                                }
-                            }
+                            Complete(succeeded);
                         });
                     }
                     else
                     {
                         IProgressResult<float, UnityEngine.Object[]> assetResult = br.Result.LoadAllAssetsAsync<UnityEngine.Object>();
                         assetResult.Callbackable().OnCallback((ar) => {
+                            bool succeeded = false;
                             try
                             {
                                 if (ar.Exception != null)
@@ -846,18 +977,13 @@ public class ResourceSystem : Singleton<ResourceSystem>
                                         onLoaded(prefab);
                                     }
                                 }
+                                succeeded = true;
                             }
                             catch (System.Exception e)
                             {
                                 Debug.LogErrorFormat("LoadBundleAssetsAsync bundleName: {0}, load all assets failure. Error:{1}", bundleName, e);
                             }
-                            finally
-                            {
-                                if (onFinish != null)
-                                {
-                                    onFinish();
-                                }
-                            }
+                            Complete(succeeded);
                         });
                     }
                 }
@@ -865,10 +991,7 @@ public class ResourceSystem : Singleton<ResourceSystem>
                 {
                     Debug.LogErrorFormat("LoadBundleAssetsAsync bundleName: {0}, asset:{1}, load bundle failure. Error:{2}", bundleName, assetName, e);
                     // 失败也要推进加载队列，避免 Whilst 管道因 onFinish 未触发而停滞。
-                    if (onFinish != null)
-                    {
-                        onFinish();
-                    }
+                    Complete(false);
                 }
             });
         }
