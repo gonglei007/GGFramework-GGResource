@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using Loxodon.Framework.Bundles;
+using Loxodon.Framework.Contexts;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEngine;
@@ -208,7 +209,7 @@ namespace GGFramework.GGResource.Tests
         }
 
         [UnityTest]
-        public IEnumerator NamedLoadsAndReloadUseRealAssetBundle()
+        public IEnumerator NamedLoadsAndReloadUseRecoveredRealAssetBundle()
         {
             const string bundle = "resource-lifetime";
             string fixture = "GGResourceTest_" + Guid.NewGuid().ToString("N");
@@ -235,18 +236,19 @@ namespace GGFramework.GGResource.Tests
                 Assert.IsNotNull(built);
                 var info = new BundleInfo(bundle, "", built.GetAssetBundleHash(bundle), 0,
                     new FileInfo(System.IO.Path.Combine(output, bundle)).Length, bundle, assetPaths);
-                var manifest = new BundleManifest(new List<BundleInfo> { info }, "1");
-                var loader = new FileAsyncBundleLoaderBuilder(new Uri(output + System.IO.Path.DirectorySeparatorChar));
+                var store = new BundleVersionStore(System.IO.Path.Combine(output, "version-store"));
+                string bundlePath = System.IO.Path.Combine(output, bundle);
+                var previous = InstallFixtureBundle(store, info, bundlePath, "v1");
+                var current = InstallFixtureBundle(store, info, bundlePath, "v2");
+                File.Delete(System.IO.Path.Combine(current.DirectoryPath, bundle));
+                Assert.That(store.ReadActiveVersion().DirectoryPath, Is.EqualTo(previous.DirectoryPath));
                 // Loxodon drives the real AssetBundle requests with runtime coroutines.
                 EditorSettings.enterPlayModeOptionsEnabled = true;
                 EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload | EnterPlayModeOptions.DisableSceneReload;
                 yield return new EnterPlayMode(false);
-                using (var manager = new BundleManager(manifest, loader))
+                sys.Init("test", store);
+                try
                 {
-                    var resources = new BundleResources(new GMappingPathInfoParser(manifest), manager);
-                    typeof(ResourceSystem).GetField("resources", BindingFlags.NonPublic | BindingFlags.Instance)
-                        .SetValue(sys, resources);
-
                     yield return LoadBatch(bundle, "first", "second");
                     ResourceObject first = sys.GetObject(ResourceSystem.Tag.UI, "first");
                     Assert.That(first?.assetObject, Is.Not.Null);
@@ -262,7 +264,11 @@ namespace GGFramework.GGResource.Tests
                     Assert.That(sys.GetAssets<TextAsset>(ResourceSystem.Tag.UI, bundle), Has.Length.EqualTo(2));
                     Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "first"), Is.Not.SameAs(first));
                     Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "first")?.assetObject, Is.Not.Null);
+                }
+                finally
+                {
                     sys.ClearResources();
+                    Context.GetApplicationContext().GetContainer().Unregister<IResources>();
                 }
                 yield return new ExitPlayMode();
             }
@@ -274,6 +280,21 @@ namespace GGFramework.GGResource.Tests
                 AssetDatabase.DeleteAsset(fixtureAssets);
                 Directory.Delete(output, true);
             }
+        }
+
+        private static BundleVersionStore.Snapshot InstallFixtureBundle(BundleVersionStore store, BundleInfo info,
+            string sourceBundle, string version)
+        {
+            string staging = store.CreateStagingDirectory();
+            string bundle = System.IO.Path.Combine(staging, info.Filename);
+            string manifest = System.IO.Path.Combine(staging, BundleSetting.ManifestFilename);
+            File.Copy(sourceBundle, bundle);
+            File.WriteAllText(manifest, new BundleManifest(new List<BundleInfo> { info }, version).ToJson());
+            return store.Activate(staging, new Dictionary<string, string>
+            {
+                [info.Filename] = BundleVersionStoreTests.FileSha256(bundle),
+                [BundleSetting.ManifestFilename] = BundleVersionStoreTests.FileSha256(manifest)
+            });
         }
 
         private IEnumerator LoadBatch(string bundle, params string[] names)

@@ -80,6 +80,16 @@ streamingAssetsPath + BundleSetting.ManifestFilename  // 只读目录（兜底�
 
 > `manifest.ActiveVariants = new string[] { "", "hd" };` 在源码中固定设定，即当前**激活变体为 `hd`**。
 
+### 发布完整热更版本
+
+使用 `GGFramework.GGResource.BundleVersionStore.OpenDefault()` 获取默认版本库。它与旧 Bundle 目录相邻，默认位于 `persistentDataPath/bundles-versions`。
+
+1. 在发布端计算 Loxodon 清单及清单列出的每个 Bundle 文件的 SHA-256。摘要表使用清单中的相对路径为键，包括清单本身。客户端从可信的发布元数据获取这张表。
+2. 调用 `CreateStagingDirectory()`，把清单和全部 Bundle 下载或复制到该目录。全部写入结束后调用 `Activate(staging, expectedSha256)`。校验内容包括清单、依赖、文件尺寸和摘要。提交成功后，这个目录会成为版本库的一部分。
+3. 下次启动时照常调用 `ResourceSystem.Init(...)`。初始化时会固定所选目录，清单和 Bundle 从该目录读取。如果当前版本的清单或文件缺失、尺寸不符，会尝试上一份可用版本。版本库无可用记录时，沿用原有本地目录和包内资源链路。
+
+切换只提交一份版本选择文件。在提交前退出时，重启继续使用旧版本。启动时复核清单摘要、文件存在性和尺寸，全部 Bundle 的 SHA-256 在提交时校验。较早的版本目录及中断留下的目录，可在确认没有加载器引用后统一回收。
+
 ---
 
 ## 三、初始化 ResourceSystem

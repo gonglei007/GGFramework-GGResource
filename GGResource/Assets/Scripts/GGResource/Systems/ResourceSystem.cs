@@ -15,6 +15,7 @@ using Loxodon.Framework.Bundles;
 using Loxodon.Framework.Contexts;
 using Loxodon.Framework.Security.Cryptography;
 using Loxodon.Framework.Asynchronous;
+using GGFramework.GGResource;
 
 /**
  * 优先从Persistent加载，如果没有，从Streaming加载。
@@ -121,8 +122,13 @@ public class ResourceSystem : Singleton<ResourceSystem>
 
     public void Init(string FrameworkBundleName)
     {
+        Init(FrameworkBundleName, null);
+    }
+
+    public void Init(string FrameworkBundleName, BundleVersionStore versionStore)
+    {
         this.FrameworkBundleName = FrameworkBundleName;
-        this.resources = CreateResources();
+        this.resources = CreateResources(versionStore);
 
         ApplicationContext context = Context.GetApplicationContext();
         context.GetContainer().Unregister<IResources>();
@@ -133,7 +139,7 @@ public class ResourceSystem : Singleton<ResourceSystem>
     {
     }
 
-    IResources CreateResources()
+    IResources CreateResources(BundleVersionStore versionStore)
     {
 //        IResources resources = null;
 #if UNITY_EDITOR
@@ -154,19 +160,23 @@ public class ResourceSystem : Singleton<ResourceSystem>
         else
 #endif
         {
-            /* Create a BundleManifestLoader. */
-            IBundleManifestLoader manifestLoader = new BundleManifestLoader();
-
-            /* Loads BundleManifest. */
-            string manifestFilePath = BundleUtil.GetStorableDirectory() + BundleSetting.ManifestFilename;
-            if (!File.Exists(manifestFilePath)) {
-                manifestFilePath = BundleUtil.GetReadOnlyDirectory() + BundleSetting.ManifestFilename;
-                //if (!BetterStreamingAssets.FileExists(manifestFilePath)) {
-                //    throw new Exception("包里和本地都找不到manifest文件！-" + manifestFilePath);
-                //}
+            BundleVersionStore.Snapshot version = (versionStore ?? BundleVersionStore.OpenDefault()).ReadActiveVersion();
+            BundleManifest manifest;
+            ILoaderBuilder builder;
+            if (version != null)
+            {
+                manifest = version.Manifest;
+                var location = new Uri(version.DirectoryPath + System.IO.Path.DirectorySeparatorChar);
+                // A selected manifest and its bundles must come from the same directory.
+                builder = new FileAsyncBundleLoaderBuilder(location);
             }
-
-            BundleManifest manifest = manifestLoader.Load(manifestFilePath);
+            else
+            {
+                string path = BundleUtil.GetStorableDirectory() + BundleSetting.ManifestFilename;
+                if (!File.Exists(path)) path = BundleUtil.GetReadOnlyDirectory() + BundleSetting.ManifestFilename;
+                manifest = new BundleManifestLoader().Load(path);
+                builder = new GBundleBuilder(new Uri(BundleUtil.GetReadOnlyDirectory()), false, null);
+            }
 
             //manifest.ActiveVariants = new string[] { "", "sd" };
             manifest.ActiveVariants = new string[] { "", "hd" };
@@ -174,17 +184,6 @@ public class ResourceSystem : Singleton<ResourceSystem>
             /* Create a PathInfoParser. */
             //IPathInfoParser pathInfoParser = new SimplePathInfoParser("@");
             IPathInfoParser pathInfoParser = new GMappingPathInfoParser(manifest);
-
-            /* Create a BundleLoaderBuilder */
-            //ILoaderBuilder builder = new WWWBundleLoaderBuilder(new Uri(BundleUtil.GetReadOnlyDirectory()), false);
-
-            /* AES128_CBC_PKCS7 */
-            //RijndaelCryptograph rijndaelCryptograph = new RijndaelCryptograph(128, Encoding.ASCII.GetBytes(this.key), Encoding.ASCII.GetBytes(this.iv));
-            //IStreamDecryptor decryptor = CryptographUtil.GetDecryptor(Algorithm.AES128_CBC_PKCS7, Encoding.ASCII.GetBytes(this.key), Encoding.ASCII.GetBytes(this.iv));
-            // 不加密
-
-            /* Use a custom BundleLoaderBuilder */
-            ILoaderBuilder builder = new GBundleBuilder(new System.Uri(BundleUtil.GetReadOnlyDirectory()), false, null);
 
             /* Create a BundleManager */
             IBundleManager manager = new BundleManager(manifest, builder);
