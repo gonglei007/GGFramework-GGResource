@@ -126,7 +126,7 @@ flowchart LR
 
 ## 注意
 
-* 当前 `Group` 固定为 "all" 统一管理；`Retain` / `DestroyObject` 支持引用计数，`ClearObjects` 用于显式清理，按业务组隔离仍需进一步完善
+* `Group` 默认是 `all`。可以用业务组隔离队列、进度和缓存，并用 `ClearObjects(group)` 清理指定组。两组持有同一个运行时对象时，最后一个持有者释放后才销毁对象。见[双组加载与释放](documents/quickstart.md#双组加载与释放)。
 * 核心源码注释较少，部分旧实现（队列 / Lua 回调）保留在注释中，可为后续演进作参考
 
 ## 文档
@@ -142,7 +142,6 @@ flowchart LR
 
 ## TODO-List
 
-* 已支持按业务组隔离加载队列、进度、缓存和释放。未指定组时使用 `all`，详见[资源分组说明](documents/manual.md#资源分组)。
 * 更完整的 Demo 演示
 
 ## 更多资料

@@ -146,7 +146,7 @@ public class ResourceDemo : MonoBehaviour
         rs = ResourceSystem.Instance;
         rs.Init("framework");
 
-        rs.Group = "all";   // 组名（源码中 setter 强制归一化为 "all"）
+        rs.Group = "lobby"; // 切换当前业务组，未设置时使用 all。
 
         // 1. 加入要加载的资源
         rs.AddResourceItem(new ResourceItem("UI_MainPanel", ResourceSystem.Tag.UI,   "uipanels/prefabs/mainpanel",  0));
@@ -154,27 +154,56 @@ public class ResourceDemo : MonoBehaviour
 
         // 2. 注册回调并开始加载
         rs.StartLoading(
-            (Exception e) => { Debug.Log("高优先级(priority==0)资源加载完成"); },
-            (Exception e) => { Debug.Log("全部资源加载完成"); }
+            error =>
+            {
+                if (error == null) Debug.Log("高优先级资源加载完成");
+                else Debug.LogException(error);
+            },
+            error =>
+            {
+                if (error != null)
+                {
+                    Debug.LogException(error);
+                    return;
+                }
+
+                var panels = rs.GetResourceTable("lobby", ResourceSystem.Tag.UI);
+                if (panels.TryGetValue("UI_MainPanel", out var panel))
+                    Instantiate(panel.assetObject);
+            }
         );
-
-        // 3.（可选）监听单个对象的加载完成事件
-        rs.onResourceLoaded += (ResourceItem item) =>
-            Debug.LogFormat("对象已就绪: name={0} path={1} tag={2}", item.name, item.path, item.tag);
-    }
-
-    void Update()
-    {
-        if (rs != null && rs.IsAllResourceLoaded())
-        {
-            // 全部加载完成，取用缓存
-            ResourceObject panel = rs.GetObject(ResourceSystem.Tag.UI, "UI_MainPanel");
-            if (panel != null)
-                GameObject.Instantiate(panel.assetObject);
-        }
     }
 }
 ```
+
+### 双组加载与释放
+
+在资源系统初始化且示例资产能被当前后端解析后，给大厅和房间提交两批资源。两次调用 `StartLoading` 各自捕获其业务组，切换当前组后，已发出的结果仍回到原组。
+
+```csharp
+rs.Group = "lobby";
+rs.AddResourceItem(new ResourceItem("UI_MainPanel", ResourceSystem.Tag.UI, "uipanels/prefabs/mainpanel", 0));
+rs.StartLoading(null, error =>
+{
+    if (error != null) Debug.LogException(error);
+    else Debug.Log("大厅资源已就绪");
+});
+
+rs.Group = "room";
+rs.AddResourceItem(new ResourceItem("UI_MainPanel", ResourceSystem.Tag.UI, "uipanels/prefabs/mainpanel", 0));
+rs.StartLoading(null, error =>
+{
+    if (error != null) Debug.LogException(error);
+    else Debug.Log("房间资源已就绪");
+});
+
+// 两组加载完成且大厅界面已关闭后执行。
+rs.ClearObjects("lobby");
+rs.Group = "room";
+Debug.Log(rs.GetObject(ResourceSystem.Tag.UI, "UI_MainPanel") != null); // True
+```
+
+如果后端给两组返回同一个 Unity 对象，清理大厅只释放大厅的持有。房间仍可使用该对象，最后一个持有者释放后才销毁。可在 [Demo 双组体验](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/resource-groups-showcase.md)观察并行加载和两次独立清理。
 
 ### 方式 B：按 Tag/Group 构建过滤表
 

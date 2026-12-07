@@ -319,7 +319,7 @@ public GBundleBuilder(Uri baseUri, bool useCache, IStreamDecryptor decryptor)
 | 属性 | 类型 | 说明 |
 |------|------|------|
 | `Singleton<ResourceSystem>.Instance` | `ResourceSystem` | 全局单例；首次访问自动创建 `(singleton) ResourceSystem` GameObject（`DontDestroyOnLoad`）|
-| `Group` | `string`（get/set） | 资源组；setter 当前被强制写为 `"all"` |
+| `Group` | `string`（get/set） | 当前业务组；默认值为 `all`，空值或空白回到 `all` |
 | `LoadNumber` | `int`（只读） | 当前已完成的加载数量（`DoLoading` 中自增）|
 | `LoadTotal` | `int`（只读） | 总加载数量（= `p0ResourceSet.Count`）|
 
