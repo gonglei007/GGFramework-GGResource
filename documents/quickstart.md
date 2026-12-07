@@ -178,6 +178,15 @@ public class ResourceDemo : MonoBehaviour
 
 ### 双组加载与释放
 
+当加载后端向大厅和房间返回同一个 Unity 对象时，分别清理两个组会得到以下结果：
+
+```mermaid
+flowchart TD
+    Both["大厅和房间都持有同一个对象"]
+    Both -->|"ClearObjects(lobby)"| Room["大厅缓存已清除<br/>房间仍持有并可访问对象"]
+    Room -->|"ClearObjects(room)，释放最后一个持有"| Released["房间缓存已清除<br/>对象可销毁"]
+```
+
 在资源系统初始化且示例资产能被当前后端解析后，给大厅和房间提交两批资源。两次调用 `StartLoading` 各自捕获其业务组，切换当前组后，已发出的结果仍回到原组。
 
 ```csharp
