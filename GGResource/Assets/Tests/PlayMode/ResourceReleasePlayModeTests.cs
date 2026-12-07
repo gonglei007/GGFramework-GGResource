@@ -27,6 +27,7 @@ namespace GGFramework.GGResource.Tests
         public IEnumerator TearDown()
         {
             if (system != null) system.ClearObjects(system.Group);
+            if (system != null) system.ClearObjects("ci-other-owner");
             foreach (var asset in assets) if (asset != null) Object.Destroy(asset);
             assets.Clear();
             if (host != null) Object.Destroy(host);
@@ -73,6 +74,34 @@ namespace GGFramework.GGResource.Tests
             Assert.That(system.GetObject(ResourceSystem.Tag.Model, "first"), Is.Null);
             Assert.That(system.GetObject(ResourceSystem.Tag.Other, "second"), Is.Null);
             Assert.That(first == null && second == null, Is.True);
+        }
+
+        [UnityTest]
+        public IEnumerator ClearingOneGroupLeavesTheOtherGroupAndSharedAssetAlive()
+        {
+            const string other = "ci-other-owner";
+            var firstGroup = system.Group;
+            var shared = new TextAsset("shared by both groups");
+            var exclusive = new TextAsset("first group only");
+            assets.Add(shared);
+            assets.Add(exclusive);
+            var entry = new ResourceObject("ci", "shared", shared);
+            system.SetObject(firstGroup, ResourceSystem.Tag.Other, entry);
+            system.SetObject(other, ResourceSystem.Tag.Other, entry);
+            system.SetObject(firstGroup, ResourceSystem.Tag.Other, new ResourceObject("ci", "exclusive", exclusive));
+
+            system.Group = other;
+            system.Retain(ResourceSystem.Tag.Other, "shared");
+            system.ClearObjects(firstGroup);
+            yield return null;
+            yield return null;
+            Assert.That(exclusive == null, Is.True);
+            Assert.That(shared != null, Is.True);
+            Assert.That(system.GetObject(ResourceSystem.Tag.Other, "shared").refCount, Is.EqualTo(1));
+            system.DestroyObject(ResourceSystem.Tag.Other, "shared");
+            yield return null;
+            yield return null;
+            Assert.That(shared == null, Is.True);
         }
     }
 }

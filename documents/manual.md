@@ -134,24 +134,29 @@ public enum Tag {
 }
 ```
 
-### 4.2 Group（资源组）
+### 资源分组
 
-`ResourceSystem.Group` 属性代表资源所属组。**源码中 setter 被强制写死为 `"all"`**（TODO：将来实现分组释放后再放开分组管理）：
-
-```csharp
-public string Group {
-    get { return group; }
-    set { group = "all"; }   // 当前固定 all，统一管理
-}
-```
-
-因此当前所有资源都归入 `"all"` 组，`GetKeyByGroupTag` 生成形如 `"all-UI"` 的缓冲桶键。
+`ResourceSystem.Group` 选择当前业务组，默认值为 `all`。资源按组和 Tag 存储，
+同名资源可以出现在不同组。调用 `AddResourceItem` 后，`StartLoading` 会捕获当时所选的组。
+切换组后，之前的加载仍将结果写回原组，进度可通过切回原组读取。
 
 ```csharp
-public string GetKeyByGroupTag(string group, Tag tag) {
-    return group + "-" + tag.ToString();
-}
+resources.Group = "lobby";
+resources.AddResourceItem(new ResourceItem("title", ResourceSystem.Tag.UI, "ui", 0));
+resources.StartLoading(null, OnLobbyLoaded);
+
+resources.Group = "room";
+resources.AddResourceItem(new ResourceItem("title", ResourceSystem.Tag.UI, "room-ui", 0));
+resources.StartLoading(null, OnRoomLoaded);
+
+// 离开大厅并关闭引用大厅资源的界面后
+resources.ClearObjects("lobby");
 ```
+
+`Reset` 取消当前组的加载计划并保留缓存。`ClearResources` 清理当前组，
+`ClearObjects(name)` 清理指定组。清理后的旧请求不会写回缓存。
+如果两组持有同一个 Unity 对象，最后一个缓存持有者释放时才会销毁对象。
+通过 `AcquireObject` 取得的句柄记录原组，切页后可直接释放该句柄。
 
 ---
 

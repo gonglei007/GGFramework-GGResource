@@ -264,10 +264,37 @@ namespace GGFramework.GGResource.Tests
                     Assert.That(sys.GetAssets<TextAsset>(ResourceSystem.Tag.UI, bundle), Has.Length.EqualTo(2));
                     Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "first"), Is.Not.SameAs(first));
                     Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "first")?.assetObject, Is.Not.Null);
+
+                    // Switch group while two real AssetBundle requests are pending.
+                    sys.Group = "lobby";
+                    sys.AddResourceItem(new ResourceItem("first", ResourceSystem.Tag.UI, bundle, 0));
+                    bool lobbyDone = false;
+                    sys.StartLoading(null, _ => lobbyDone = true);
+                    sys.Group = "room";
+                    sys.AddResourceItem(new ResourceItem("first", ResourceSystem.Tag.UI, bundle, 0));
+                    sys.AddResourceItem(new ResourceItem("third", ResourceSystem.Tag.UI, bundle, 0));
+                    bool roomDone = false;
+                    sys.StartLoading(null, _ => roomDone = true);
+                    float deadline = Time.realtimeSinceStartup + 10f;
+                    while ((!lobbyDone || !roomDone) && Time.realtimeSinceStartup < deadline) yield return null;
+                    Assert.That(lobbyDone && roomDone, Is.True);
+                    Assert.That(sys.LoadNumber, Is.EqualTo(2));
+                    var roomFirst = sys.GetObject(ResourceSystem.Tag.UI, "first");
+                    Assert.That(roomFirst?.assetObject, Is.Not.Null);
+                    sys.Group = "lobby";
+                    Assert.That(sys.LoadNumber, Is.EqualTo(1));
+                    Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "first"), Is.Not.SameAs(roomFirst));
+                    Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "third"), Is.Null);
+                    sys.ClearResources();
+                    sys.Group = "room";
+                    Assert.That(sys.GetObject(ResourceSystem.Tag.UI, "first"), Is.SameAs(roomFirst));
+                    Assert.That(roomFirst.assetObject != null, Is.True);
                 }
                 finally
                 {
-                    sys.ClearResources();
+                    sys.ClearObjects("lobby");
+                    sys.ClearObjects("room");
+                    sys.ClearObjects(ResourceSystem.DefaultGroup);
                     Context.GetApplicationContext().GetContainer().Unregister<IResources>();
                 }
                 yield return new ExitPlayMode();

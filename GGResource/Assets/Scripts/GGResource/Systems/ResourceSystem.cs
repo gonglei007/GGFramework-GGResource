@@ -62,14 +62,26 @@ public class ResourceSystem : Singleton<ResourceSystem>
 
     private IResources resources;
 
-    private bool isHighResourceLoaded = false;
-    private bool isAllResourceLoaded = false;
+    private sealed class GroupLoadState
+    {
+        public readonly List<ResourceItem> Requests = new();
+        public readonly HashSet<ResourceItem> HighPriority = new();
+        public List<ResourceItem> Pending = new();
+        public int Completed, Total;
+        public bool HighLoaded, AllLoaded;
+        public Action<Exception> OnHighLoaded, OnAllLoaded;
+    }
 
-    private List<ResourceItem> resourceList = new List<ResourceItem>(100);
-    private HashSet<ResourceItem> p0ResourceSet = new HashSet<ResourceItem>();
-
-    //private ConcurrentQueue<ResourceItem> loadingQueue = null;// new ConcurrentQueue<ResourceItem>();       // 资源加载队列。
-    private List<ResourceItem> loadingList = new List<ResourceItem>();
+    private readonly Dictionary<string, GroupLoadState> groupLoads = new(StringComparer.Ordinal);
+    private GroupLoadState CurrentLoad
+    {
+        get
+        {
+            if (!groupLoads.TryGetValue(Group, out var state))
+                groupLoads.Add(Group, state = new GroupLoadState());
+            return state;
+        }
+    }
 
     private Dictionary<string, Dictionary<string, ResourceObject>> resourceBuffer = new Dictionary<string, Dictionary<string, ResourceObject>>();
     private readonly HashSet<(string Group, Tag Tag, string Bundle)> completeBundles = new();
@@ -77,34 +89,17 @@ public class ResourceSystem : Singleton<ResourceSystem>
     private readonly Dictionary<(string Group, Tag Tag, string Name), List<ResourceWaiter>> loadListeners = new();
     private Dictionary<string, string> assetBundleMap = new Dictionary<string, string>(1000);
 
-    private int loadNumber = 0;
-    private int loadTotal = 0;
+    public const string DefaultGroup = "all";
+    private string group = DefaultGroup;
 
-    private string group = "";
-
-    public string Group {
-        get {
-            return group;
-        }
-        set {
-            //group = value;
-            group = "all";  //TODO: GL-暂时设定为一个组，让所有资源统一管理。将来有了资源释放功能后再改为分组管理。
-        }
-    }
-
-    public int LoadNumber {
-        get {
-            return loadNumber;
-        }
-    }
-
-    public int LoadTotal
+    public string Group
     {
-        get
-        {
-            return loadTotal;
-        }
+        get => group;
+        set => group = string.IsNullOrWhiteSpace(value) ? DefaultGroup : value;
     }
+
+    public int LoadNumber => CurrentLoad.Completed;
+    public int LoadTotal => CurrentLoad.Total;
 
     private void Awake()
     {
@@ -196,11 +191,11 @@ public class ResourceSystem : Singleton<ResourceSystem>
     }
 
     public bool IsHighResourceLoaded() {
-        return isHighResourceLoaded;
+        return CurrentLoad.HighLoaded;
     }
 
     public bool IsAllResourceLoaded() {
-        return isAllResourceLoaded;
+        return CurrentLoad.AllLoaded;
     }
 
     public ResourceObject[] GetAssets<T>(Tag tag, string bundleName) {
@@ -312,134 +307,69 @@ public class ResourceSystem : Singleton<ResourceSystem>
     }
 
     public void ReorderDownloadListByBundleName(string bundleName) {
+        var pending = CurrentLoad.Pending;
         Debug.LogWarning("===>针对Bundle排序:" + bundleName);
-        if (loadingList.Count > 0)
+        if (pending.Count > 0)
         {
-            Debug.LogWarning("===>排序前:" + loadingList[0].path);
+            Debug.LogWarning("===>排序前:" + pending[0].path);
         }
-        foreach (ResourceItem resourceItem in loadingList) {
+        foreach (ResourceItem resourceItem in pending) {
             if (bundleName == resourceItem.path && !resourceItem.loading)
             {
-                loadingList.Remove(resourceItem);
-                loadingList.Insert(0, resourceItem);
+                pending.Remove(resourceItem);
+                pending.Insert(0, resourceItem);
                 break;
             }
             else {
                 //Debug.LogWarning("===>此资源没有在加载列表中:" + resourceItem.path + "|" + resourceItem.loading.ToString());
             }
         }
-        if (loadingList.Count > 0)
+        if (pending.Count > 0)
         {
-            Debug.LogWarning("===>排序后:" + loadingList[0].path);
+            Debug.LogWarning("===>排序后:" + pending[0].path);
         }
     }
 
     public void DoLoading()
     {
-        var batch = loadingList;
         string batchGroup = Group;
+        var state = CurrentLoad;
+        var batch = state.Pending;
         int revision = GetGroupRevision(batchGroup);
-        bool IsCurrentBatch() => ReferenceEquals(batch, loadingList) && GetGroupRevision(batchGroup) == revision;
-        this.loadNumber = 0;
-        // P1 修复：loadTotal 此前取 p0ResourceSet.Count（仅 0 优先级资源），而 loadNumber 对每个完成资源自增，
-        // 存在非 p0 资源时进度会出现 loadNumber>loadTotal 或提前到顶。改为取本轮实际入队数量，与 loadNumber 语义对齐。
-        this.loadTotal = loadingList.Count;
-        //TODO: 一次处理的数量要有限制。
-        //int resourceCount = loadingQueue.Count;
-        int resourceCount = loadingList.Count;
-        Whilst whilst = new Whilst(
-            // 测试
-            () => {
-                //return loadingQueue != null && loadingQueue.Count > 0;
-                return IsCurrentBatch() && batch.Count > 0;
-            },
-            // 执行
-            (Action<Exception> callback) => {
-                ResourceItem resourceItem = batch[0];
+        bool IsCurrentBatch() => ReferenceEquals(batch, state.Pending) && GetGroupRevision(batchGroup) == revision;
+        state.Completed = 0;
+        state.Total = batch.Count;
+        new Whilst(
+            () => IsCurrentBatch() && batch.Count > 0,
+            callback =>
+            {
+                ResourceItem item = batch[0];
                 batch.RemoveAt(0);
-                if (resourceItem != null)
-                //ResourceItem resourceItem;
-                //if (loadingQueue.TryDequeue(out resourceItem))
-                {
-                    Action onLoadFinish = () =>
+                LoadFromBundleAsync(item, batchGroup, IsCurrentBatch,
+                    loaded => onResourceLoaded?.Invoke(loaded),
+                    () =>
                     {
-                        resourceItem.loading = false;
-                        if (!IsCurrentBatch())
+                        item.loading = false;
+                        if (IsCurrentBatch())
                         {
-                            callback(null);
-                            return;
-                        }
-                        this.loadNumber++;
-                        resourceCount--;
-                        if (p0ResourceSet.Count > 0)
-                        {
-                            if (p0ResourceSet.Contains(resourceItem))
+                            state.Completed++;
+                            if (state.HighPriority.Remove(item) && state.HighPriority.Count == 0)
                             {
-                                p0ResourceSet.Remove(resourceItem);
-                                if (p0ResourceSet.Count == 0)
-                                {
-                                    isHighResourceLoaded = true;
-                                    if (this.onHighResourceLoaded != null)
-                                    {
-                                        this.onHighResourceLoaded(null);
-                                    }
-                                }
+                                state.HighLoaded = true;
+                                state.OnHighLoaded?.Invoke(null);
                             }
-                        }
-                        if (resourceCount <= 0 && IsCurrentBatch())
-                        {
-                            isAllResourceLoaded = true;
-                            if (this.onAllResourceLoaded != null)
+                            if (IsCurrentBatch() && state.Completed == state.Total)
                             {
-                                this.onAllResourceLoaded(null);
+                                state.AllLoaded = true;
+                                state.OnAllLoaded?.Invoke(null);
                             }
                         }
                         callback(null);
-                    };
-                    Action<ResourceItem> onAssetLoaded = (ResourceItem loadedResourceItem) => {
-                        //if (this.onResourceLoadedX != null)
-                        //{
-                        //    this.onResourceLoadedX.Call(loadedResourceItem);
-                        //}
-                        if (this.onResourceLoaded != null)
-                        {
-                            this.onResourceLoaded(loadedResourceItem);
-                        }
-                    };
-                    LoadFromBundleAsync(resourceItem, batchGroup, IsCurrentBatch, onAssetLoaded, onLoadFinish);
-                    //TODO: 检查是否已经加载过资源，如果加载过，跳过。
-                    //if (resourceItem.name != null)
-                    //{
-                    //    LoadFromBundleAsync(resourceItem, (ResourceItem item)=> {
-                    //        onLoadFinish();
-                    //    });
-                    //}
-                    //else {
-                    //    LoadAllFromBundleAsync(resourceItem, null, (bool done)=> {
-                    //        onLoadFinish();
-                    //    });
-                    //}
-                }
-                else {
-                    callback(new Exception("Get ResourceItem error!"));
-                }
+                    });
             },
-            // 结果
-            (Exception e) => {
-                //if (e != null)
-                //{
-                //    GameDebugger.sPushLog(e.ToString());
-                //}
-                //else
-                //{
-                //    GameDebugger.sPushLog("Finish loading tables!");
-                //}
-            });
+            _ => { });
     }
 
-    /**
-     * 用于分组加载的封装。
-     */
     private int GetGroupRevision(string resourceGroup) =>
         groupRevisions.TryGetValue(resourceGroup, out int revision) ? revision : 0;
 
@@ -522,6 +452,14 @@ public class ResourceSystem : Singleton<ResourceSystem>
             return;
         }
         Dictionary<string, ResourceObject> resourceTable = GetResourceTable(group, tag);
+        foreach (var otherTable in resourceBuffer.Values)
+        {
+            if (ReferenceEquals(otherTable, resourceTable) ||
+                !otherTable.TryGetValue(resourceObject.assetName, out var other) ||
+                !ReferenceEquals(other, resourceObject)) continue;
+            resourceObject = new ResourceObject(resourceObject.bundleName, resourceObject.assetName, resourceObject.assetObject);
+            break;
+        }
         if (resourceTable.TryGetValue(resourceObject.assetName, out var previous) &&
             previous != null && !ReferenceEquals(previous, resourceObject)) {
             completeBundles.Remove((group, tag, previous.bundleName));
@@ -653,7 +591,16 @@ public class ResourceSystem : Singleton<ResourceSystem>
             completeBundles.Remove((group, tag, resource.bundleName));
         }
         else if (current != null && current.assetObject == resource.assetObject) return;
-        DestroyAsset(resource.assetObject);
+        DestroyUncachedAsset(resource.assetObject);
+    }
+
+    private void DestroyUncachedAsset(UnityEngine.Object asset)
+    {
+        if (!asset) return;
+        foreach (var table in resourceBuffer.Values)
+            foreach (var resource in table.Values)
+                if (resource != null && !resource.released && resource.assetObject == asset) return;
+        DestroyAsset(asset);
     }
 
     /// <summary>
@@ -705,12 +652,7 @@ public class ResourceSystem : Singleton<ResourceSystem>
     public void ClearObjects(string group) {
         if (group == null) return;
         groupRevisions[group] = GetGroupRevision(group) + 1;
-        if (group == Group)
-        {
-            loadingList.Clear();
-            isHighResourceLoaded = false;
-            isAllResourceLoaded = false;
-        }
+        groupLoads.Remove(group);
         completeBundles.RemoveWhere(bundle => bundle.Group == group);
         foreach (var key in new List<(string Group, Tag Tag, string Name)>(loadListeners.Keys))
         {
@@ -733,7 +675,7 @@ public class ResourceSystem : Singleton<ResourceSystem>
         {
             if (resource == null || resource.released) continue;
             resource.released = true;
-            DestroyAsset(resource.assetObject);
+            DestroyUncachedAsset(resource.assetObject);
         }
     }
 
@@ -772,40 +714,34 @@ public class ResourceSystem : Singleton<ResourceSystem>
     //    }
     //}
 
-    public void Reset() {
-        //loadingCount = 0;
-        isHighResourceLoaded = false;
-        isAllResourceLoaded = false;
-        resourceList.Clear();
-        p0ResourceSet.Clear();
-        //loadingQueue = new ConcurrentQueue<ResourceItem>();
-        loadingList = new List<ResourceItem>();
+    public void Reset()
+    {
+        groupRevisions[Group] = GetGroupRevision(Group) + 1;
+        groupLoads.Remove(Group);
     }
 
-    public void AddResourceItem(ResourceItem resourceItem) {
-        resourceList.Add(resourceItem);
+    public void AddResourceItem(ResourceItem resourceItem)
+    {
+        if (resourceItem == null) throw new ArgumentNullException(nameof(resourceItem));
+        CurrentLoad.Requests.Add(resourceItem);
     }
 
-    /// <summary>
-    /// 清理当前stage的资源。
-    /// </summary>
-    public void ClearResources() {
-        // 因 Group setter 恒为 "all"，等价于清理当前统一组缓存的资源对象。
-        ClearObjects(this.Group);
-    }
+    public void ClearResources() => ClearObjects(Group);
 
-    public void StartLoading(Action<Exception> onHighResourceLoaded, Action<Exception> onAllResourceLoaded) {
+    public void StartLoading(Action<Exception> onHighResourceLoaded, Action<Exception> onAllResourceLoaded)
+    {
         this.onHighResourceLoaded = onHighResourceLoaded;
         this.onAllResourceLoaded = onAllResourceLoaded;
-        isHighResourceLoaded = false;
-        isAllResourceLoaded = false;
-        loadingList = resourceList.FindAll(FindLoadingResource);
-        loadingList.Sort(CompareResourcePriority);
-        p0ResourceSet.Clear();
-        foreach (var item in loadingList)
-        {
-            if (item.priority == 0) p0ResourceSet.Add(item);
-        }
+        var state = CurrentLoad;
+        state.OnHighLoaded = onHighResourceLoaded;
+        state.OnAllLoaded = onAllResourceLoaded;
+        state.HighLoaded = false;
+        state.AllLoaded = false;
+        state.Pending = state.Requests.FindAll(FindLoadingResource);
+        state.Pending.Sort(CompareResourcePriority);
+        state.HighPriority.Clear();
+        foreach (var item in state.Pending)
+            if (item.priority == 0) state.HighPriority.Add(item);
         DoLoading();
     }
 

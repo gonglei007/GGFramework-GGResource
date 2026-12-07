@@ -142,7 +142,7 @@ flowchart LR
 
 ## TODO-List
 
-* 按业务组隔离的资源管理（当前 `Group` 统一为 `all`）
+* 已支持按业务组隔离加载队列、进度、缓存和释放。未指定组时使用 `all`，详见[资源分组说明](documents/manual.md#资源分组)。
 * 更完整的 Demo 演示
 
 ## 更多资料
