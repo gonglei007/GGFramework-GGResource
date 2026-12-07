@@ -133,6 +133,7 @@ flowchart LR
 
 * [如何快速接入?](documents/quickstart.md)
 * [技术手册](documents/manual.md)
+* [普通 AssetBundle 加载后端](documents/native-bundle-loader.md)
 
 ## 进群沟通
 
