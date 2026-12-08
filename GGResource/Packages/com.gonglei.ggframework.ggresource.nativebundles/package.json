@@ -1,0 +1,12 @@
+{
+  "name": "com.gonglei.ggframework.ggresource.nativebundles",
+  "version": "0.1.0-preview.1",
+  "displayName": "GGResource Native AssetBundles",
+  "description": "Load and own ordinary Unity AssetBundles from local files or HTTP(S).",
+  "unity": "6000.3",
+  "dependencies": {
+    "com.unity.modules.assetbundle": "1.0.0",
+    "com.unity.modules.unitywebrequest": "1.0.0",
+    "com.unity.modules.unitywebrequestassetbundle": "1.0.0"
+  }
+}

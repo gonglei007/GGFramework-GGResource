@@ -7,6 +7,16 @@
       "dependencies": {},
       "hash": "a5395876d2e7899ebcd15cf0bbc93d5ba6f278b0"
     },
+    "com.gonglei.ggframework.ggresource.nativebundles": {
+      "version": "file:com.gonglei.ggframework.ggresource.nativebundles",
+      "depth": 0,
+      "source": "embedded",
+      "dependencies": {
+        "com.unity.modules.assetbundle": "1.0.0",
+        "com.unity.modules.unitywebrequest": "1.0.0",
+        "com.unity.modules.unitywebrequestassetbundle": "1.0.0"
+      }
+    },
     "com.unity.2d.animation": {
       "version": "13.0.4",
       "depth": 1,

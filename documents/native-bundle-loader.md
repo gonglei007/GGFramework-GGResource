@@ -4,6 +4,14 @@
 
 ## 加载和释放
 
+使用 Unity **6000.3**，在 Package Manager 选择 **Install package from git URL**，输入以下地址。
+
+```text
+https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.nativebundles#nativebundles-v0.1.0-preview.1
+```
+
+若业务脚本使用程序集定义，添加 `GGFramework.GGResource.NativeBundles` 引用。包内只有加载器的运行时程序集和回归测试，运行时依赖均为 Unity 内置模块。
+
 ```csharp
 using System;
 using System.Collections;

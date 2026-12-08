@@ -8,7 +8,7 @@
       "name": "resource-editmode",
       "kind": "nunit",
       "platform": "EditMode",
-      "minimum": 15,
+      "minimum": 27,
       "graphics": false
     },
     {

@@ -18,6 +18,10 @@
 
 ## 快速开始
 
+只需要普通 AssetBundle 加载时，可在 Unity Package Manager 安装独立的 **Native AssetBundles 0.1.0-preview.1**。它支持本地文件和 HTTP(S)、按顺序预载依赖，以及释放时统一卸载。[安装地址与示例](documents/native-bundle-loader.md)
+
+### 完整 GGResource 工程
+
 在准备存放代码的目录运行：
 
 ```powershell
