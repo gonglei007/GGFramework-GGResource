@@ -3,6 +3,7 @@
   "references": [
     "UnityEngine.TestRunner",
     "GGFramework.GGResource",
+        "GGFramework.GGResource.Groups",
     "GGFramework.Core.Runtime",
     "LocalPackages"
   ],

@@ -1,5 +1,5 @@
 {
-  "testables": ["com.gonglei.ggframework.ggresource.nativebundles"],
+  "testables": ["com.gonglei.ggframework.ggresource.groups", "com.gonglei.ggframework.ggresource.nativebundles"],
   "dependencies": {
     "com.gonglei.ggframework.core": "https://github.com/gonglei007/GGFramework-Core.git#v0.1.1",
     "com.unity.ai.navigation": "2.0.12",

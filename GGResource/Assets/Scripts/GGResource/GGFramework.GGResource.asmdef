@@ -3,7 +3,8 @@
     "rootNamespace": "",
     "references": [
         "LocalPackages",
-        "GGFramework.Core.Runtime"
+        "GGFramework.Core.Runtime",
+        "GGFramework.GGResource.Groups"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

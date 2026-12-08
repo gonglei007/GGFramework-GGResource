@@ -194,6 +194,25 @@ namespace GGFramework.GGResource.Tests
         }
 
         [Test]
+        public void AcquireObject_SurvivesReplacementAndReleaseFromAnotherGroup()
+        {
+            var original = NewTexture();
+            var replacement = NewTexture();
+            sys.Group = "lobby";
+            sys.SetObject("lobby", ResourceSystem.Tag.UI, new ResourceObject("shared", "atlas", original));
+            sys.SetObject("room", ResourceSystem.Tag.UI, new ResourceObject("shared", "atlas", original));
+            using var page = sys.AcquireObject(ResourceSystem.Tag.UI, "atlas", _ => { });
+
+            sys.SetObject("lobby", ResourceSystem.Tag.UI, new ResourceObject("shared", "atlas", replacement));
+            sys.ClearObjects("room");
+            Assert.IsTrue(original != null, "The old page still has a live handle.");
+            page.Dispose();
+            Assert.IsTrue(original == null);
+            Assert.IsTrue(replacement != null);
+            sys.ClearObjects("lobby");
+        }
+
+        [Test]
         public void ClearResources_DropsOldWaitersWithoutDroppingNewWaiters()
         {
             int oldCalls = 0;
