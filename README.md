@@ -22,6 +22,8 @@
 
 需要按业务组管理请求、缓存和引用时，可安装 **GGResource Groups 0.1.0-preview.1** 并注入读取后端。完整工程的 `ResourceSystem` 也使用同一运行时。[分组包安装与生命周期](GGResource/Packages/com.gonglei.ggframework.ggresource.groups/README.md)
 
+需要完整版本的校验、激活和回退时，可安装 **GGResource Bundle Version Store 0.1.0-preview.1**。版本库接受宿主提供的清单和根目录，完整工程继续通过 Loxodon 适配器获取默认路径。 [版本库安装与接入](GGResource/Packages/com.gonglei.ggframework.ggresource.versioning/README.md)
+
 ### 完整 GGResource 工程
 
 在准备存放代码的目录运行：

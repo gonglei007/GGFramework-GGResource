@@ -4,7 +4,8 @@
     "references": [
         "LocalPackages",
         "GGFramework.Core.Runtime",
-        "GGFramework.GGResource.Groups"
+        "GGFramework.GGResource.Groups",
+        "GGFramework.GGResource.Versioning"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

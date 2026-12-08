@@ -1,0 +1,10 @@
+{
+  "name": "com.gonglei.ggframework.ggresource.versioning",
+  "version": "0.1.0-preview.1",
+  "displayName": "GGResource Bundle Version Store",
+  "description": "Verify, activate, and recover complete local Bundle versions using caller-provided manifests.",
+  "unity": "6000.3",
+  "dependencies": {
+    "com.unity.modules.jsonserialize": "1.0.0"
+  }
+}
