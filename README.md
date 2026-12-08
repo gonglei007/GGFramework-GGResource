@@ -12,7 +12,7 @@
 
 ## 模块关系
 
-本工程通过 UPM 固定使用 **Core v0.1.1**，资源后端由工程内 Loxodon Framework 等依赖提供。GGUI 和 Demo 保留了资源实现的源码副本；这里的修复需要显式同步到消费工程。
+本工程通过 UPM 固定使用 **Core v0.1.1**，资源后端由工程内 Loxodon Framework 等依赖提供。GGUI 完整工程和 Demo 旧场景保留资源兼容源码。Demo 大厅通过 UPM 使用 Groups、Native AssetBundles 和 Bundle Version Store，升级时调整对应固定依赖。
 
 完整依赖图、工程锁定版本和源码副本边界由[架构文档中心](https://github.com/gonglei007/GGFramework-Docs#模块关系)统一维护。
 
@@ -42,6 +42,23 @@ git clone https://github.com/gonglei007/GGFramework-GGResource.git
 ## 简介
 
 GGResource 是一个面向游戏客户端的**资源管理系统**，基于 Loxodon Framework 的 AssetBundle 体系构建。它提供按分组 / 标签分类、优先级排序、异步加载队列、缓存与状态回调，并支持编辑器模拟模式，让资源加载更方便、可控、可调试。
+
+### 独立包如何组合
+
+```mermaid
+flowchart TD
+    Host["宿主 · 路径、清单与生命周期"]
+    Store["Version Store · 校验、激活、回退"]
+    Loader["Native AssetBundles · 加载和卸载 Bundle"]
+    Groups["Groups · 分组队列、缓存、引用"]
+    Host -->|"提交暂存版本"| Store
+    Store -->|"返回可读的版本目录"| Host
+    Host -->|"提供本地路径或 HTTP(S) 地址"| Loader
+    Host -->|"注入资源读取后端"| Groups
+    Groups -.->|"后端可以使用已加载的 Bundle"| Loader
+```
+
+图中连线表示宿主组合时的数据与调用关系。三个包可以独立安装，Groups 的读取后端也可以接 Unity Resources。
 
 ### 架构示意
 

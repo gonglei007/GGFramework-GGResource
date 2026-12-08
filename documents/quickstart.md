@@ -9,6 +9,13 @@
 
 ---
 
+## 选择安装方式
+
+- 普通本地或 HTTP(S) AssetBundle 加载使用 [Native AssetBundles](native-bundle-loader.md)。
+- 分组队列、缓存与引用管理使用 [Groups 包](../GGResource/Packages/com.gonglei.ggframework.ggresource.groups/README.md)。宿主提供读取后端。
+- 暂存、校验、激活和回退使用 [Bundle Version Store](../GGResource/Packages/com.gonglei.ggframework.ggresource.versioning/README.md)。宿主提供版本库目录与清单解析器。
+- 需要旧 `ResourceSystem`、Loxodon 路径或 Simulation 时，按下文接入完整工程。
+
 ## 一、将代码复制到你的工程
 
 ### 1. 拷贝项目目录
@@ -43,6 +50,17 @@ Assets/
 ```
 
 > Core 的 Runtime 程序集 `autoReferenced: true`，`Assembly-CSharp` 中的 `ResourceSystem` 可直接解析到 `Singleton<T>`，无需额外改 asmdef。
+
+### 完整工程的独立包依赖
+
+复制 `Assets/Scripts/GGResource` 到其他工程时，还需在 Unity Package Manager 使用以下 Git URL。直接打开本仓的 `GGResource` 工程时，工程已经包含它们的内嵌包。
+
+| 包 | 完整源码中的使用方 | Git URL |
+| --- | --- | --- |
+| Groups | `ResourceSystem` 和资源数据模型 | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.groups#groups-v0.1.0-preview.1` |
+| Version Store | 通过 Loxodon 获取默认路径的旧版本库适配器 | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#versioning-v0.1.0-preview.1` |
+
+若源码使用自定义 asmdef，添加 `GGFramework.GGResource.Groups` 和 `GGFramework.GGResource.Versioning` 程序集引用。Native AssetBundles 是可独立选用的加载后端，完整工程的旧 Loxodon 路径可继续使用。
 
 ### 3. 添加一条 `using`
 
