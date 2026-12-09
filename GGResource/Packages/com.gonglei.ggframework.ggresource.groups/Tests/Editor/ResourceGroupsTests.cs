@@ -79,13 +79,15 @@ public class ResourceGroupsTests
         var replacement = new TextAsset("replacement");
         groups.Put("lobby", tag, new GroupResource("bundle", "atlas", original));
         groups.Put("room", tag, new GroupResource("bundle", "atlas", original));
-        using var lease = groups.Listen("lobby", tag, "atlas", _ => { }, retain: true);
+        Object acquired = null;
+        using var lease = groups.AcquireAsset("lobby", tag, "atlas", asset => acquired = asset);
+        Assert.That(acquired, Is.SameAs(original));
 
         groups.Put("lobby", tag, new GroupResource("bundle", "atlas", replacement));
         groups.Clear("room");
         Assert.That(original != null, Is.True);
         lease.Dispose();
         Assert.That(original == null, Is.True);
-        Assert.That(groups.Find("lobby", tag, "atlas").assetObject, Is.SameAs(replacement));
+        Assert.That(groups.FindAsset("lobby", tag, "atlas"), Is.SameAs(replacement));
     }
 }

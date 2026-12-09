@@ -212,8 +212,11 @@ namespace GGFramework.GGResource.Groups
             catch (Exception error) { Complete(error); }
         }
 
-        // Maintains the legacy mutable table API. Prefer Find and Put in new code.
-        public Dictionary<string, TEntry> GetTable(string group, TTag tag)
+        /// <summary>Compatibility entry point for callers that require the original mutable dictionary.</summary>
+        [Obsolete("Use FindAsset or AcquireAsset to consume resources and Put to register them.")]
+        public Dictionary<string, TEntry> GetTable(string group, TTag tag) => GetOrCreateTable(group, tag);
+
+        private Dictionary<string, TEntry> GetOrCreateTable(string group, TTag tag)
         {
             var key = (group, tag);
             if (!tables.TryGetValue(key, out var table)) tables.Add(key, table = new(StringComparer.Ordinal));
@@ -221,11 +224,22 @@ namespace GGFramework.GGResource.Groups
         }
 
         public TEntry Find(string group, TTag tag, string name) =>
-            GetTable(group, tag).TryGetValue(name, out var entry) ? entry : null;
+            tables.TryGetValue((group, tag), out var table) && table.TryGetValue(name, out var entry) ? entry : null;
+
+        /// <summary>Looks up an asset without retaining it or exposing the resource entry.</summary>
+        public Object FindAsset(string group, TTag tag, string name) => Find(group, tag, name)?.assetObject;
+
+        /// <summary>Retains the delivered asset until the returned handle is disposed.</summary>
+        public IDisposable AcquireAsset(string group, TTag tag, string name, Action<Object> callback)
+        {
+            if (callback == null) throw new ArgumentNullException(nameof(callback));
+            return Listen(group, tag, name, entry => callback(entry.assetObject), retain: true);
+        }
 
         public TEntry[] FindBundle<T>(string group, TTag tag, string bundle)
         {
-            var result = GetTable(group, tag).Values
+            if (!tables.TryGetValue((group, tag), out var table)) return null;
+            var result = table.Values
                 .Where(entry => entry != null && entry.bundleName == bundle && entry.assetObject != null && entry.assetObject is T)
                 .ToArray();
             return result.Length == 0 ? null : result;
@@ -235,7 +249,7 @@ namespace GGFramework.GGResource.Groups
         {
             if (disposed) throw new ObjectDisposedException(nameof(ResourceGroups<TTag, TRequest, TEntry>));
             if (entry == null) return null;
-            var table = GetTable(group, tag);
+            var table = GetOrCreateTable(group, tag);
             table.TryGetValue(entry.assetName, out var previous);
             if (ReferenceEquals(previous, entry)) return entry;
             if (entry.Retired || entry.Released || tables.Values.Any(other => other.Values.Contains(entry)))
@@ -325,8 +339,8 @@ namespace GGFramework.GGResource.Groups
         private void Release(string group, TTag tag, string name, TEntry entry)
         {
             if (entry.Released) return;
-            var table = GetTable(group, tag);
-            if (table.TryGetValue(name, out var current) && ReferenceEquals(entry, current))
+            if (tables.TryGetValue((group, tag), out var table) &&
+                table.TryGetValue(name, out var current) && ReferenceEquals(entry, current))
             {
                 table.Remove(name);
                 completeBundles.Remove((group, tag, entry.bundleName));
