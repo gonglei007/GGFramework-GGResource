@@ -34,7 +34,7 @@ git clone https://github.com/gonglei007/GGFramework-GGResource.git
 ```
 
 1. 用 Unity **6000.3.13f1** 打开 `GGResource` 工程，等待包解析完成。
-2. 从[集成 Demo 的资源页](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/showcase-guide.md)体验本地加载、缓存引用、Simulation 和真实 Bundle；本模块的 [Demo.unity](GGResource/Assets/Demo/Demo.unity) 为场景参考。
+2. 从集成 Demo 的资源页体验本地加载、缓存引用、Simulation 和真实 Bundle。跟着[双组加载与释放](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/resource-groups-showcase.md)观察各组独立释放及共享资源保留，或运行[热更切换与回退](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/showcase-guide.md#资源示例)。本仓的 [Demo.unity](GGResource/Assets/Demo/Demo.unity) 可作为完整工程的场景参考。
 3. 在自己的工程中按[快速接入指南](documents/quickstart.md)复制框架与依赖，保留 manifest 中的 Core 固定引用。
 4. 为测试资产设置 AssetBundle 名称；编辑器可用 `Loxodon::Framework::Bundle::SimulateInEditor` 菜单切换模拟模式，运行时先准备 Bundle 与清单。
 5. 准备好资源后调用 `ResourceSystem.Instance.Init("Game")`，再按资产清单使用 `AddResourceItem` / `StartLoading`。具体路径格式、回调与清理方式见[技术手册](documents/manual.md)。
@@ -166,16 +166,12 @@ flowchart LR
 | --- | -------- | -------- |
 | QQ群: | 242500383 | [![GLTOP游戏研发与技术1群](https://pub.idqqimg.com/wpa/images/group.png)](https://qm.qq.com/cgi-bin/qm/qr?k=fy4Z65nE-5Jd1ay8FkJpDc9iPJyW3d38&jump_from=webapi) |
 
-## TODO-List
-
-* 更完整的 Demo 演示
-
 ## 更多资料
 
 * [游戏开发图谱](https://github.com/gonglei007/GameDevMind)
 
 ## 自动化 Unity 回归与 CI
 
-本仓契约：[ci/unity-regression.json](ci/unity-regression.json)。EditMode 至少 15 项、PlayMode 至少 2 项。新 PlayMode 检查最后引用释放后的原生对象销毁，以及显式独占组清理后的缓存/原生对象释放；不初始化 Loxodon 或宣称全量内存无泄漏。
+本仓契约：[ci/unity-regression.json](ci/unity-regression.json)。EditMode 至少 35 项、PlayMode 至少 2 项。PlayMode 检查最后引用释放后的原生对象销毁，以及显式独占组清理后的缓存/原生对象释放；不初始化 Loxodon 或宣称全量内存无泄漏。
 
 共享执行器按 [Demo `6fba3a3`](https://github.com/gonglei007/GGFramework-Demo/tree/6fba3a32aae1951df8dd034dd15f36a36ab25895/tools/ci) 固定复用，保持本模块运行时依赖不变。[本地命令、一次性 Windows runner、触发规则、artifact 与边界](https://github.com/gonglei007/GGFramework-Demo/blob/6fba3a32aae1951df8dd034dd15f36a36ab25895/tools/ci/README.md)统一维护。分支 push 会排队真实 Unity job，PR 托管契约检查不能代替 Unity；没有 runner 时不会计为 Unity 通过。每轮结束后注销 runner，不安装服务、不上传 Unity 授权。
