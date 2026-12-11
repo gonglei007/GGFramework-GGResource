@@ -3,7 +3,7 @@
 > GGResource 是 GGFramework 的 Unity 资源加载系统，负责对 LoxodonFramework 的 Bundle 加载能力进行封装，
 > 提供 **编辑器 Simulation 模拟加载** 与 **运行时 AssetBundle 加载** 双路径支持、资源缓存、加载队列、优先级加载与监听回调等能力。
 
-- 适用 Unity 版本：**Unity 6000.3.13f1**
+- 适用 Unity 版本：**Unity 6000.7.0f1**
 - 核心依赖：**GGFramework.Core**（`Singleton` / `CoroutineUtil` 单一源，经 UPM 引用 `#v0.1.1`）、**LoxodonFramework**（Bundles / Contexts / Asynchronous / Security.Cryptography）、**CsAsync**（Whilst / Waterfall）、**SimpleJson**
 - 核心单例：`ResourceSystem`（位于 `GGResource/Assets/Scripts/GGResource/Systems/ResourceSystem.cs`，继承 `Singleton<ResourceSystem>`；`Singleton<T>` 由 GGFramework.Core 提供，工程内已无本地副本）
 

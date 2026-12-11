@@ -2,7 +2,7 @@
 
 基于 Loxodon Framework 的 Unity 资源管理模块，提供 AssetBundle / Simulation 双路径、异步加载、优先级、缓存和引用计数。
 
-[![Unity 6000.3.13f1](https://img.shields.io/badge/Unity-6000.3.13f1-222222?logo=unity)](https://github.com/gonglei007/GGFramework-GGResource/blob/main/GGResource/ProjectSettings/ProjectVersion.txt) [![Core dependency v0.1.1](https://img.shields.io/badge/Core_dependency-v0.1.1-2563eb)](https://github.com/gonglei007/GGFramework-Core/tree/v0.1.1) [![Branch main](https://img.shields.io/badge/Branch-main-64748b)](https://github.com/gonglei007/GGFramework-GGResource/tree/main)
+[![Unity 6000.7.0f1](https://img.shields.io/badge/Unity-6000.7.0f1-222222?logo=unity)](https://github.com/gonglei007/GGFramework-GGResource/blob/main/GGResource/ProjectSettings/ProjectVersion.txt) [![Core dependency v0.1.1](https://img.shields.io/badge/Core_dependency-v0.1.1-2563eb)](https://github.com/gonglei007/GGFramework-Core/tree/v0.1.1) [![Branch main](https://img.shields.io/badge/Branch-main-64748b)](https://github.com/gonglei007/GGFramework-GGResource/tree/main)
 
 ## 项目导航
 
@@ -33,7 +33,7 @@ git clone https://github.com/gonglei007/GGFramework-GGResource.git
 # 在 Unity Hub 中打开 GGFramework-GGResource/GGResource
 ```
 
-1. 用 Unity **6000.3.13f1** 打开 `GGResource` 工程，等待包解析完成。
+1. 用 Unity **6000.7.0f1** 打开 `GGResource` 工程，等待包解析完成。
 2. 从集成 Demo 的资源页体验本地加载、缓存引用、Simulation 和真实 Bundle。跟着[双组加载与释放](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/resource-groups-showcase.md)观察各组独立释放及共享资源保留，或运行[热更切换与回退](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/showcase-guide.md#资源示例)。本仓的 [Demo.unity](GGResource/Assets/Demo/Demo.unity) 可作为完整工程的场景参考。
 3. 在自己的工程中按[快速接入指南](documents/quickstart.md)复制框架与依赖，保留 manifest 中的 Core 固定引用。
 4. 为测试资产设置 AssetBundle 名称；编辑器可用 `Loxodon::Framework::Bundle::SimulateInEditor` 菜单切换模拟模式，运行时先准备 Bundle 与清单。
