@@ -45,6 +45,8 @@ GGResource 是一个面向游戏客户端的**资源管理系统**，基于 Loxo
 
 ### 独立包如何组合
 
+从源码接入 Groups 时，`FindAsset` 适合临时借用，`AcquireAsset` 适合由调用方持有并显式释放。公开预览版和 Demo 的固定提交仍以保留监听句柄为接入方式。[查询、持有与分组释放](GGResource/Packages/com.gonglei.ggframework.ggresource.groups/README.md#asset-lookup-and-lifetime-on-main)
+
 ```mermaid
 flowchart TD
     Host["宿主 · 路径、清单与生命周期"]
