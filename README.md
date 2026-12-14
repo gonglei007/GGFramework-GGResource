@@ -14,7 +14,7 @@
 
 本工程通过 UPM 固定使用 **Core v0.1.1**，资源后端由工程内 Loxodon Framework 等依赖提供。GGUI 完整工程和 Demo 旧场景保留资源兼容源码。Demo 大厅通过 UPM 使用 Groups、Native AssetBundles 和 Bundle Version Store，升级时调整对应固定依赖。
 
-完整依赖图、工程锁定版本和源码副本边界由[架构文档中心](https://github.com/gonglei007/GGFramework-Docs#模块关系)统一维护。
+完整依赖图、工程锁定版本和源码副本边界由[架构文档中心](https://github.com/gonglei007/GGFramework-Docs#模块关系)统一维护。 [框架迭代计划与当前任务](https://github.com/gonglei007/GGFramework-Docs/blob/main/roadmap/project-milestone-backlog.md)
 
 ## 快速开始
 
