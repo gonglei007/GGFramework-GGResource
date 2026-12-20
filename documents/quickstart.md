@@ -57,8 +57,10 @@ Assets/
 
 | 包 | 完整源码中的使用方 | Git URL |
 | --- | --- | --- |
-| Groups | `ResourceSystem` 和资源数据模型 | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.groups#groups-v0.1.0-preview.1` |
+| Groups | `ResourceSystem` 和资源数据模型 | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.groups#groups-v0.1.0-preview.2` |
 | Version Store | 通过 Loxodon 获取默认路径的旧版本库适配器 | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#versioning-v0.1.0-preview.1` |
+
+Groups preview.2 提供 `FindAsset` 即时借用和 `AcquireAsset` 跨帧持有。后者只订阅一次，读取由宿主启动。详见[调用审查与回退](groups-lifetime.md)。
 
 若源码使用自定义 asmdef，添加 `GGFramework.GGResource.Groups` 和 `GGFramework.GGResource.Versioning` 程序集引用。Native AssetBundles 是可独立选用的加载后端，完整工程的旧 Loxodon 路径可继续使用。
 

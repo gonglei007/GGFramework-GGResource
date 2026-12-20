@@ -22,7 +22,8 @@ namespace GGFramework.GGResource.Groups
         {
             public List<(TRequest Request, bool High)> Pending;
             public int Completed, Total, HighRemaining;
-            public bool Pumping, Waiting, Finished;
+            public bool Pumping, Finished;
+            public TRequest Active;
             public Exception FirstError, HighError;
             public Action<Exception> High, Done;
             public Action<TRequest, string, Object> AssetLoaded;
@@ -89,6 +90,7 @@ namespace GGFramework.GGResource.Groups
                 Pending = pending, Total = pending.Count, HighRemaining = pending.Count(item => item.Item2),
                 High = high, Done = done, AssetLoaded = assetLoaded
             };
+            StopActiveRead(state.Batch);
             state.Batch = batch;
             if (batch.HighRemaining == 0) Notify(batch.High, null);
             Pump(group, state, batch);
@@ -107,7 +109,15 @@ namespace GGFramework.GGResource.Groups
 
         public void Reset(string group)
         {
-            groups.Remove(group);
+            if (groups.Remove(group, out var state)) StopActiveRead(state.Batch);
+        }
+
+        // The backend may still finish. Only this batch may change its request's loading flag.
+        private static void StopActiveRead(Batch batch)
+        {
+            if (batch?.Active == null) return;
+            batch.Active.loading = false;
+            batch.Active = null;
         }
 
         public void Resume(string group)
@@ -133,18 +143,21 @@ namespace GGFramework.GGResource.Groups
             batch.Pumping = true;
             try
             {
-                while (Current(group, state, batch) && !batch.Waiting)
+                while (Current(group, state, batch) && batch.Active == null)
                 {
                     if (batch.Pending.Count == 0)
                     {
                         batch.Finished = true;
-                        Notify(batch.Done, batch.FirstError);
+                        var done = batch.Done;
+                        batch.Done = batch.High = null;
+                        batch.AssetLoaded = null;
+                        Notify(done, batch.FirstError);
                         return;
                     }
 
                     var (request, high) = batch.Pending[0];
                     batch.Pending.RemoveAt(0);
-                    batch.Waiting = true;
+                    batch.Active = request;
                     Read(group, request, () => Current(group, state, batch), batch.AssetLoaded, error =>
                     {
                         if (!Current(group, state, batch)) return;
@@ -155,7 +168,7 @@ namespace GGFramework.GGResource.Groups
                             batch.HighError ??= error;
                             if (--batch.HighRemaining == 0) Notify(batch.High, batch.HighError);
                         }
-                        batch.Waiting = false;
+                        batch.Active = null;
                         Pump(group, state, batch);
                     });
                 }
@@ -170,7 +183,7 @@ namespace GGFramework.GGResource.Groups
             string selector = request.name;
             var tag = request.tag;
             var key = (group, tag, bundle);
-            var table = GetTable(group, tag);
+            var table = GetOrCreateTable(group, tag);
             if (selector == null ? completeBundles.Contains(key) :
                 table.TryGetValue(selector, out var cached) && cached != null &&
                 cached.bundleName == bundle && cached.assetObject != null)
@@ -186,8 +199,9 @@ namespace GGFramework.GGResource.Groups
             {
                 if (finished) return;
                 finished = true;
+                if (!current()) return;
                 request.loading = false;
-                if (error == null && current() && wholeBundle != null && wholeBundle.Count > 0 &&
+                if (error == null && wholeBundle != null && wholeBundle.Count > 0 &&
                     wholeBundle.All(entry => table.TryGetValue(entry.assetName, out var value) &&
                         ReferenceEquals(entry, value) && entry.assetObject != null))
                     completeBundles.Add(key);
@@ -198,7 +212,13 @@ namespace GGFramework.GGResource.Groups
             {
                 read(bundle, selector, asset =>
                 {
-                    if (finished || !current() || asset == null) return;
+                    if (asset == null) return;
+                    if (finished || !current())
+                    {
+                        // A runtime copy can arrive after reset, teardown or even completion.
+                        if (ownsLoadedAssets) ReleaseAsset(asset, true);
+                        return;
+                    }
                     string name = Path.GetFileNameWithoutExtension(asset.name);
                     if (!table.TryGetValue(name, out var entry) || entry?.bundleName != bundle || entry.assetObject != asset)
                         entry = Put(group, tag, createEntry(bundle, name, asset), ownsLoadedAssets);
@@ -229,7 +249,8 @@ namespace GGFramework.GGResource.Groups
         /// <summary>Looks up an asset without retaining it or exposing the resource entry.</summary>
         public Object FindAsset(string group, TTag tag, string name) => Find(group, tag, name)?.assetObject;
 
-        /// <summary>Retains the delivered asset until the returned handle is disposed.</summary>
+        /// <summary>Subscribes once without starting a read. Cache hits invoke callback inline.
+        /// Dispose cancels this wait or releases its exact entry. Clear invalidates every hold in the group.</summary>
         public IDisposable AcquireAsset(string group, TTag tag, string name, Action<Object> callback)
         {
             if (callback == null) throw new ArgumentNullException(nameof(callback));
@@ -316,6 +337,7 @@ namespace GGFramework.GGResource.Groups
             entry.refCount++;
             waiter.Release = () =>
             {
+                if (entry.Released) return; // Clear already invalidated this hold.
                 entry.HandleCount--;
                 entry.refCount--;
                 if (entry.refCount == 0) Release(group, tag, name, entry);
@@ -353,9 +375,14 @@ namespace GGFramework.GGResource.Groups
             if (entry.Released) return;
             entry.Released = true;
             retiredEntries.Remove(entry);
-            var asset = entry.assetObject;
+            entry.refCount = entry.HandleCount = 0;
+            ReleaseAsset(entry.assetObject, entry.Owned);
+        }
+
+        private void ReleaseAsset(Object asset, bool owned)
+        {
             if (ReferenceEquals(asset, null)) return;
-            if (entry.Owned) deferredOwned.Add(asset);
+            if (owned) deferredOwned.Add(asset);
             if (!deferredOwned.Contains(asset)) return;
             if (retiredEntries.Keys.Any(other => other.assetObject == asset) ||
                 tables.Values.Any(table => table.Values.Any(other =>

@@ -2,9 +2,9 @@
 
 基于 Loxodon Framework 的 Unity 资源管理模块，提供 AssetBundle / Simulation 双路径、异步加载、优先级、缓存和引用计数。
 
-[![Unity 工程 6000.7.0f1](https://img.shields.io/badge/Unity_project-6000.7.0f1-222222?logo=unity)](https://github.com/gonglei007/GGFramework-GGResource/blob/main/GGResource/ProjectSettings/ProjectVersion.txt) [![Groups v0.1.0-preview.1](https://img.shields.io/badge/Groups-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/groups-v0.1.0-preview.1) [![Native Bundles v0.1.0-preview.1](https://img.shields.io/badge/Native%20Bundles-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/nativebundles-v0.1.0-preview.1) [![Version Store v0.1.0-preview.1](https://img.shields.io/badge/Version%20Store-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/versioning-v0.1.0-preview.1)
+[![Unity 工程 6000.7.0f1](https://img.shields.io/badge/Unity_project-6000.7.0f1-222222?logo=unity)](https://github.com/gonglei007/GGFramework-GGResource/blob/main/GGResource/ProjectSettings/ProjectVersion.txt) [![Groups v0.1.0-preview.2](https://img.shields.io/badge/Groups-v0.1.0--preview.2-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/groups-v0.1.0-preview.2) [![Native Bundles v0.1.0-preview.1](https://img.shields.io/badge/Native%20Bundles-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/nativebundles-v0.1.0-preview.1) [![Version Store v0.1.0-preview.1](https://img.shields.io/badge/Version%20Store-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/versioning-v0.1.0-preview.1)
 
-**[发布状态](https://github.com/gonglei007/GGFramework-Docs/blob/main/roadmap/package-status.md#ggresource)**　三个独立包均为公开预览。资源持有新接口 `AcquireAsset` 尚未进入 Groups 标签。
+**[发布状态](https://github.com/gonglei007/GGFramework-Docs/blob/main/roadmap/package-status.md#ggresource)**　Groups、Native AssetBundles 和 Bundle Version Store 为公开预览。Groups preview.2 已提供 `FindAsset` 和 `AcquireAsset`，并兼容旧接口。
 
 ## 项目导航
 
@@ -26,7 +26,7 @@
 
 只需要普通 AssetBundle 加载时，可在 Unity Package Manager 安装独立的 **Native AssetBundles 0.1.0-preview.1**。它支持本地文件和 HTTP(S)、按顺序预载依赖，以及释放时统一卸载。[安装地址与示例](documents/native-bundle-loader.md)
 
-需要按业务组管理请求、缓存和引用时，可安装 **GGResource Groups 0.1.0-preview.1** 并注入读取后端。完整工程的 `ResourceSystem` 也使用同一运行时。[分组包安装与生命周期](GGResource/Packages/com.gonglei.ggframework.ggresource.groups/README.md)
+需要按业务组管理请求、缓存和引用时，可安装 **GGResource Groups 0.1.0-preview.2** 并注入读取后端。完整工程的 `ResourceSystem` 也使用同一运行时。[分组包安装与生命周期](GGResource/Packages/com.gonglei.ggframework.ggresource.groups/README.md)
 
 需要完整版本的校验、激活和回退时，可安装 **GGResource Bundle Version Store 0.1.0-preview.1**。版本库接受宿主提供的清单和根目录，完整工程继续通过 Loxodon 适配器获取默认路径。 [版本库安装与接入](GGResource/Packages/com.gonglei.ggframework.ggresource.versioning/README.md)
 
@@ -51,7 +51,7 @@ GGResource 是一个面向游戏客户端的**资源管理系统**，基于 Loxo
 
 ### 独立包如何组合
 
-从源码接入 Groups 时，`FindAsset` 适合临时借用，`AcquireAsset` 适合由调用方持有并显式释放。公开预览版和 Demo 的固定提交仍以保留监听句柄为接入方式。[查询、持有与分组释放](GGResource/Packages/com.gonglei.ggframework.ggresource.groups/README.md#asset-lookup-and-lifetime-on-main)
+接入 Groups preview.2 时，`FindAsset` 适合临时借用，`AcquireAsset` 适合由调用方持有并显式释放。Demo 仍固定在 preview.1 的提交，使用 `Listen(..., retain: true)`。[调用审查与独立宿主](documents/groups-lifetime.md) · [查询、持有与分组释放](GGResource/Packages/com.gonglei.ggframework.ggresource.groups/README.md#借用持有与取消)
 
 ```mermaid
 flowchart TD
