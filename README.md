@@ -1,8 +1,10 @@
-# GGResource (内测版)
+# GGResource
 
 基于 Loxodon Framework 的 Unity 资源管理模块，提供 AssetBundle / Simulation 双路径、异步加载、优先级、缓存和引用计数。
 
-[![Unity 6000.7.0f1](https://img.shields.io/badge/Unity-6000.7.0f1-222222?logo=unity)](https://github.com/gonglei007/GGFramework-GGResource/blob/main/GGResource/ProjectSettings/ProjectVersion.txt) [![Core dependency v0.1.1](https://img.shields.io/badge/Core_dependency-v0.1.1-2563eb)](https://github.com/gonglei007/GGFramework-Core/tree/v0.1.1) [![Branch main](https://img.shields.io/badge/Branch-main-64748b)](https://github.com/gonglei007/GGFramework-GGResource/tree/main)
+[![Unity 工程 6000.7.0f1](https://img.shields.io/badge/Unity_project-6000.7.0f1-222222?logo=unity)](https://github.com/gonglei007/GGFramework-GGResource/blob/main/GGResource/ProjectSettings/ProjectVersion.txt) [![Groups v0.1.0-preview.1](https://img.shields.io/badge/Groups-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/groups-v0.1.0-preview.1) [![Native Bundles v0.1.0-preview.1](https://img.shields.io/badge/Native%20Bundles-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/nativebundles-v0.1.0-preview.1) [![Version Store v0.1.0-preview.1](https://img.shields.io/badge/Version%20Store-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/versioning-v0.1.0-preview.1)
+
+**[发布状态](https://github.com/gonglei007/GGFramework-Docs/blob/main/roadmap/package-status.md#ggresource)**　三个独立包均为公开预览。资源持有新接口 `AcquireAsset` 尚未进入 Groups 标签。
 
 ## 项目导航
 
