@@ -1,0 +1,13 @@
+{
+  "name": "com.gonglei.ggframework.ggresource.loading",
+  "version": "0.1.0",
+  "displayName": "GGResource Loading",
+  "description": "Grouped main-thread reads with deduplication, target rebinding and budgeted cache ownership.",
+  "unity": "6000.3",
+  "unityRelease": "13f1",
+  "dependencies": {
+    "com.gonglei.ggframework.core": "0.4.0-preview.3",
+    "com.gonglei.ggframework.ggresource.groups": "0.1.0-preview.1",
+    "com.unity.modules.unitywebrequest": "1.0.0"
+  }
+}

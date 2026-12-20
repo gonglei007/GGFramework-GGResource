@@ -1,0 +1,8 @@
+{
+  "name": "GGFramework.GGResource.Loading",
+  "rootNamespace": "GGFramework.GGResource.Loading",
+  "references": [
+    "GGFramework.Core.Runtime",
+    "GGFramework.GGResource.Groups"
+  ]
+}

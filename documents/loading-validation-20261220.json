@@ -1,0 +1,28 @@
+{
+  "base": "d28e6c21ac586721bb97b6ee03a5be5f43c6508c",
+  "core": "7bb636fafc54521676da4e7ac08a7d98e4ad9876",
+  "packageSha256": "aa695c24cf75a79577c6c39a192ead7ce64a64648242fcb58a92273310829b97",
+  "tests": [
+    {
+      "host": "6000.3.13f1 Groups + Loading",
+      "suite": "edit",
+      "passed": 8,
+      "total": 8,
+      "sha256": "6b07882a9f0fb74c155998a4e24df0515ea11e4f14e383f10438c121ce3dc23f"
+    },
+    {
+      "host": "6000.7.0f1 resource host",
+      "suite": "EditMode",
+      "passed": 39,
+      "total": 39,
+      "sha256": "89bc2d8bed1cefbdbdf9bfb22a571be01719f16d2b8c428f91824802077ba0cd"
+    },
+    {
+      "host": "6000.7.0f1 resource host",
+      "suite": "PlayMode",
+      "passed": 3,
+      "total": 3,
+      "sha256": "dfe75e583c13495106d4b86da569eb441eeab3dfef0b493bb668942c94c8ede3"
+    }
+  ]
+}

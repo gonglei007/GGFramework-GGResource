@@ -1,0 +1,14 @@
+{
+  "name": "GGFramework.GGResource.Loading.Tests",
+  "references": [
+    "GGFramework.GGResource.Loading",
+    "GGFramework.GGResource.Groups",
+    "GGFramework.Core.Runtime"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ]
+}

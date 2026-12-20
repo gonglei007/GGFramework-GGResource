@@ -12,9 +12,13 @@
 
 > **先体验整体框架**：[打开独立 Demo](https://github.com/gonglei007/GGFramework-Demo#快速开始)，体验资源、HTTP、UI、用户 SDK 与 Lua 的集成流程。[操作指南](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/showcase-guide.md) · [验收记录](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/showcase-verification.md)。
 
+## 动态资源加载
+
+[Loading 0.1.0](GGResource/Packages/com.gonglei.ggframework.ggresource.loading/README.md) 使用独立标签 `loading-v0.1.0`。它组合 Core 的并发队列和缓存与 Groups 的分组订阅，提供按键去重、目标重绑、跨组复用和释放。宿主注入请求、解码、资源权重、显示与销毁策略。独立包最低 Unity 6000.3.13f1，依赖 Core 0.4.0-preview.3 与 Groups 0.1.0-preview.1。[候选包测试记录](documents/loading-validation-20261220.json)
+
 ## 模块关系
 
-本工程通过 UPM 固定使用 **Core v0.1.1**，资源后端由工程内 Loxodon Framework 等依赖提供。GGUI 完整工程和 Demo 旧场景保留资源兼容源码。Demo 大厅通过 UPM 使用 Groups、Native AssetBundles 和 Bundle Version Store，升级时调整对应固定依赖。
+本工程通过 UPM 固定使用 **Core v0.4.0-preview.3**，资源后端由工程内 Loxodon Framework 等依赖提供。GGUI 完整工程和 Demo 旧场景保留资源兼容源码。Demo 大厅通过 UPM 使用 Groups、Native AssetBundles 和 Bundle Version Store，升级时调整对应固定依赖。
 
 完整依赖图、工程锁定版本和源码副本边界由[架构文档中心](https://github.com/gonglei007/GGFramework-Docs#模块关系)统一维护。 [框架迭代计划与当前任务](https://github.com/gonglei007/GGFramework-Docs/blob/main/roadmap/project-milestone-backlog.md)
 
@@ -140,7 +144,7 @@ flowchart LR
 
 ## 依赖
 
-* **GGFramework.Core** — `Singleton` / `CoroutineUtil` 等基础类的单一源，经 UPM git URL 引用（`#v0.1.1`）；工程内原本地 `Singleton.cs` 副本已删除
+* **GGFramework.Core** — `Singleton` / `CoroutineUtil` 等基础类的单一源，经 UPM git URL 引用（`#v0.4.0-preview.3`）；工程内原本地 `Singleton.cs` 副本已删除
 * **Loxodon Framework** — 底层 AssetBundle 加载 / 协程 / 加密（位于 `Assets/LocalPackages`）
 * **CsAsync** — 异步任务流库（`Waterfall` / `Whilst` / `Each`），用于串联加载队列（位于 `Assets/LocalPackages`）
 * **SimpleJson** — 轻量 JSON 序列化库
