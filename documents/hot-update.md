@@ -1,6 +1,22 @@
 # GGHotUpdate、GGLua 与发布工具
 
-本地预览版 `0.1.0-preview.1`，Unity 6000.7。三个包的唯一源码在 GGFramework-GGResource 仓库根目录的 `HotUpdate/`、`Lua/`、`HotUpdate.Editor/`。可以通过 Package Manager 的本地安装入口选择各自的 `package.json`。Demo 将这三份源码打成项目内的 UPM 压缩包，独立克隆时不需要旁边有资源仓库。开发时在相邻仓库布局下运行 `python GGFramework-Demo/tools/pack-hot-update.py`，再让 Unity 解析包。以 Demo 的 `Packages/manifest.json` 和锁文件为依赖版本依据。
+Unity 6000.7 公开预览版 `0.1.0-preview.1`。三个 Git 标签都指向 [d97ea7c](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)。Release 附件供离线安装，Demo 直接使用标签。
+
+[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.1) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.1)
+
+将下面的依赖合入项目 `Packages/manifest.json`，保留其余包。只使用 GGLua 时可单独安装。GGHotUpdate.Editor 需要 GGHotUpdate，后者需要显式提供 Transport 和 Versioning 的 Git 来源。可对照 [Demo 清单](https://github.com/gonglei007/GGFramework-Demo/blob/1eca736ca20e755ff4bca524fc6b0f151b74244c/unity_project/Packages/manifest.json) 与 [依赖锁](https://github.com/gonglei007/GGFramework-Demo/blob/1eca736ca20e755ff4bca524fc6b0f151b74244c/unity_project/Packages/packages-lock.json)。
+
+```json
+{
+  "dependencies": {
+    "com.gonglei.ggframework.ggresource.versioning": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#fb82f48dd87934ad800cc98716f3bf1b920df46a",
+    "com.gonglei.ggframework.ggnetwork.transport": "https://github.com/gonglei007/GGFramework-GGNetwork.git?path=/Transport#c9883069717586a478aa5c21b57b15553da566f1",
+    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.1",
+    "com.gonglei.ggframework.gglua": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/Lua#lua-v0.1.0-preview.1",
+    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.1"
+  }
+}
+```
 
 | 组装位置 | 职责 |
 | --- | --- |
