@@ -1,0 +1,10 @@
+{
+  "name": "GGFramework.GGHotUpdate.Editor",
+  "rootNamespace": "GGFramework.GGHotUpdate.Editor",
+  "references": [
+    "GGFramework.GGHotUpdate"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ]
+}

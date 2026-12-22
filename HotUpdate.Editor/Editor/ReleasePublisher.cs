@@ -1,0 +1,161 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using UnityEditor;
+using UnityEngine;
+
+namespace GGFramework.GGHotUpdate.Editor
+{
+    [Serializable]
+    public sealed class ReleaseBuild
+    {
+        public string source, output, group, version;
+        public string[] clients = { "*.*.*" };
+        public bool zip;
+        public string[] mirrors;
+    }
+
+    public static class ReleasePublisher
+    {
+        // CI: -executeMethod GGFramework.GGHotUpdate.Editor.ReleasePublisher.Build -ggRelease config.json
+        [MenuItem("GGFramework/Hot Update/Publish release from JSON")]
+        public static void Build()
+        {
+            string[] args = Environment.GetCommandLineArgs();
+            int index = Array.IndexOf(args, "-ggRelease");
+            string file = index >= 0 ? args[index + 1] : Application.isBatchMode
+                ? throw new ArgumentException("Missing -ggRelease")
+                : EditorUtility.OpenFilePanel("Release build", "", "json");
+            if (!string.IsNullOrEmpty(file)) Debug.Log(Publish(JsonUtility.FromJson<ReleaseBuild>(File.ReadAllText(file))));
+        }
+
+        // Immutable snapshots under output/group/version. Only current.json is replaceable.
+        public static string Publish(ReleaseBuild build)
+        {
+            string source = Path.GetFullPath(build.source).TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
+            string group = Segment(build.group), version = Segment(build.version);
+            string root = Path.GetFullPath(Path.Combine(build.output, group));
+            if ((root + Path.DirectorySeparatorChar).StartsWith(source, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Output inside source");
+            string release = Path.Combine(root, version);
+            Directory.CreateDirectory(root);
+            using var writer = new FileStream(Path.Combine(root, ".publish"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+            if (Directory.Exists(release)) throw new IOException("Release already exists: " + release);
+            string current = Path.Combine(root, "current.json");
+            var previous = new Dictionary<string, string>();
+            if (File.Exists(current))
+            {
+                string last = JsonUtility.FromJson<HotfixResponse>(File.ReadAllText(current)).data.version;
+                previous = ContentFile.Parse(File.ReadAllText(Path.Combine(root, Segment(last), "files.txt")))
+                    .ToDictionary(x => x.path, x => x.hash);
+            }
+
+            string temp = Path.Combine(root, ".staging-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(temp);
+            try
+            {
+                var lines = new List<string>();
+                var changed = new List<string>();
+                foreach (string file in Enumerate(source).OrderBy(x => x, StringComparer.Ordinal))
+                {
+                    string name = ContentFile.SafePath(file.Substring(source.Length).Replace('\\', '/'));
+                    if (name.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (new[] { "files.txt", "achieve.zip", "delta.zip", "release.json", "removed.txt" }
+                        .Contains(name, StringComparer.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Reserved release filename: " + name);
+                    string dest = Path.Combine(temp, name);
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                    File.Copy(file, dest);
+                    string hash = ContentFile.Digest(dest);
+                    lines.Add(name + "|" + hash + "|" + new FileInfo(dest).Length);
+                    if (!previous.TryGetValue(name, out string old) || old != hash) changed.Add(name);
+                    previous.Remove(name);
+                }
+                string text = string.Join("\n", lines) + "\n";
+                var files = ContentFile.Parse(text);
+                string list = Path.Combine(temp, "files.txt");
+                File.WriteAllText(list, text);
+                File.WriteAllLines(Path.Combine(temp, "removed.txt"), previous.Keys.OrderBy(x => x, StringComparer.Ordinal));
+                Pack(temp, "delta.zip", changed);
+                if (build.zip) Pack(temp, "achieve.zip", files.Select(x => x.path));
+                var info = new ReleaseInfo
+                {
+                    group = group, version = version, plistName = "files.txt", enableClientVersions = build.clients,
+                    manifestSha256 = ContentFile.Digest(list), tablesMD5 = ContentFile.Digest(list, true),
+                    archive = build.zip ? "achieve.zip" : null,
+                    archiveSha256 = build.zip ? ContentFile.Digest(Path.Combine(temp, "achieve.zip")) : null,
+                    dataUrlList = build.mirrors?.Length > 0 ? build.mirrors : new[] { "./" + version + "/" }
+                };
+                if (info.enableClientVersions == null || info.enableClientVersions.Length == 0 ||
+                    info.enableClientVersions.Any(s => s == null || !System.Text.RegularExpressions.Regex.IsMatch(
+                        s, @"^([0-9]+|\*)(\.([0-9]+|\*)){2}$")))
+                    throw new ArgumentException("Invalid client patterns");
+                string json = JsonUtility.ToJson(new HotfixResponse { code = 200, data = info }, true);
+                File.WriteAllText(Path.Combine(temp, "release.json"), json);
+                Directory.Move(temp, release);
+                Select(root, version);
+                return current;
+            }
+            finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+        }
+
+        public static void Rollback(string output, string group, string version)
+        {
+            string root = Path.Combine(output, Segment(group));
+            using var writer = new FileStream(Path.Combine(root, ".publish"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+            Select(root, Segment(version));
+        }
+
+        private static void Select(string root, string version)
+        {
+            string dir = Path.Combine(root, version);
+            string json = File.ReadAllText(Path.Combine(dir, "release.json"));
+            var info = JsonUtility.FromJson<HotfixResponse>(json).data;
+            string list = Path.Combine(dir, "files.txt");
+            if (info.version != version || ContentFile.Digest(list) != info.manifestSha256 ||
+                ContentFile.Parse(File.ReadAllText(list)).Any(f => !f.Matches(Path.Combine(dir, f.path))) ||
+                (!string.IsNullOrEmpty(info.archive) && ContentFile.Digest(Path.Combine(dir, "achieve.zip")) != info.archiveSha256))
+                throw new InvalidDataException("Incomplete release: " + version);
+            string current = Path.Combine(root, "current.json");
+            string next = current + "." + Guid.NewGuid().ToString("N");
+            File.WriteAllText(next, json);
+            if (File.Exists(current)) File.Replace(next, current, null);
+            else File.Move(next, current);
+        }
+
+        private static string Segment(string s) =>
+            System.Text.RegularExpressions.Regex.IsMatch(ContentFile.SafePath(s), @"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$")
+                ? s : throw new ArgumentException("Invalid release identifier");
+
+        private static IEnumerable<string> Enumerate(string source)
+        {
+            if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Linked source: " + source);
+            foreach (string path in Directory.EnumerateFileSystemEntries(source))
+            {
+                var attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("Linked file: " + path);
+                if ((attributes & FileAttributes.Directory) != 0)
+                {
+                    foreach (var file in Enumerate(path)) yield return file;
+                }
+                else yield return path;
+            }
+        }
+
+        private static void Pack(string root, string name, IEnumerable<string> paths)
+        {
+            using var zip = ZipFile.Open(Path.Combine(root, name), ZipArchiveMode.Create);
+            foreach (string path in paths)
+            {
+                var entry = zip.CreateEntry(path);
+                entry.LastWriteTime = new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                using var output = entry.Open();
+                using var input = File.OpenRead(Path.Combine(root, path));
+                input.CopyTo(output);
+            }
+        }
+    }
+}

@@ -1,5 +1,7 @@
 # GGResource
 
+**热更新本地预览**　[GGHotUpdate、GGLua、编辑器发布与源站验证](documents/hot-update.md) 提供分组更新、旧清单迁移、ZIP 回退、Lua 补丁和差异发布。源码位于仓库根目录，Demo 已通过本地 UPM 包接入，尚未发布 Git 标签。
+
 基于 Loxodon Framework 的 Unity 资源管理模块，提供 AssetBundle / Simulation 双路径、异步加载、优先级、缓存和引用计数。
 
 [![Unity 工程 6000.7.0f1](https://img.shields.io/badge/Unity_project-6000.7.0f1-222222?logo=unity)](https://github.com/gonglei007/GGFramework-GGResource/blob/main/GGResource/ProjectSettings/ProjectVersion.txt) [![Groups v0.1.0-preview.2](https://img.shields.io/badge/Groups-v0.1.0--preview.2-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/groups-v0.1.0-preview.2) [![Native Bundles v0.1.0-preview.1](https://img.shields.io/badge/Native%20Bundles-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/nativebundles-v0.1.0-preview.1) [![Version Store v0.1.0-preview.1](https://img.shields.io/badge/Version%20Store-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/versioning-v0.1.0-preview.1)

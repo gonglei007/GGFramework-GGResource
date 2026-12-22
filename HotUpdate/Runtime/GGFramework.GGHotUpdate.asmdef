@@ -1,0 +1,8 @@
+{
+  "name": "GGFramework.GGHotUpdate",
+  "rootNamespace": "GGFramework.GGHotUpdate",
+  "references": [
+    "GGFramework.GGResource.Versioning",
+    "GGFramework.GGNetwork.Runtime"
+  ]
+}
