@@ -1,5 +1,7 @@
 # GGHotUpdate、GGLua 与发布工具
 
+[热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
+
 Unity 6000.7 公开预览版 `0.1.0-preview.1`。三个 Git 标签都指向 [d97ea7c](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)。Release 附件供离线安装，Demo 直接使用标签。
 
 [GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.1) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.1)
