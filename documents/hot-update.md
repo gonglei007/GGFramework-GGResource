@@ -2,20 +2,77 @@
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 
-Unity 6000.7 公开预览版 `0.1.0-preview.1`。三个 Git 标签都指向 [d97ea7c](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)。Release 附件供离线安装，Demo 直接使用标签。
+## 跨分组版本集
 
-[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.1) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.1)
+GGHotUpdate 和 GGHotUpdate.Editor 的跨组版本为 `0.1.0-preview.2`，GGLua 仍使用已发布的 preview.1。版本集要求所有分组共同准备、共同提交。单组 `UpdateClient`、原有发布目录和 Lua 补丁 API 继续可用。
 
-将下面的依赖合入项目 `Packages/manifest.json`，保留其余包。只使用 GGLua 时可单独安装。GGHotUpdate.Editor 需要 GGHotUpdate，后者需要显式提供 Transport 和 Versioning 的 Git 来源。可对照 [Demo 清单](https://github.com/gonglei007/GGFramework-Demo/blob/1eca736ca20e755ff4bca524fc6b0f151b74244c/unity_project/Packages/manifest.json) 与 [依赖锁](https://github.com/gonglei007/GGFramework-Demo/blob/1eca736ca20e755ff4bca524fc6b0f151b74244c/unity_project/Packages/packages-lock.json)。
+```mermaid
+flowchart TD
+    P[ReleasePublisher.PublishSet] --> M[release-sets/current.json]
+    M --> H[HotUpdateManager.UpdateAsync]
+    H --> T[table 配置]
+    H --> B[bundle 二进制资源]
+    H --> L[asset 脚本]
+    T --> V[同一候选目录下校验内容并创建运行时]
+    B --> V
+    L --> V
+    V -->|全部成功| S[原子替换 release-selection.json]
+    S --> A[切换 Active 后释放旧运行时]
+    V -->|失败或取消| K[保留旧选择与运行时]
+    R[RollbackAsync 校验上一套并重建运行时] --> S
+```
+
+### 构建和发布
+
+先用 `ReleasePublisher.Publish` 生成各组的不可变目录，随后锁定一组兼容的版本。分组的版本号可以不同。版本集客户端只读取一个总入口，单组的 `current.json` 不参与选择。
+
+```csharp
+ReleasePublisher.PublishSet(output, "season-2", new Dictionary<string, string>
+{
+    ["table"] = "v2", ["bundle"] = "v7", ["asset"] = "v3"
+});
+// 需要服务端回滚时，重新选择已存在且完整的版本集。
+ReleasePublisher.RollbackSet(output, "season-1");
+```
+
+`python Tools/HotUpdate/publish.py Build/Releases release-sets season-2 https://origin.example.com/game` 会在本地核对每组清单、摘要和内容。加 `--apply` 才会上传。所有不可变对象上传并回读成功后，工具通过 ETag 条件写入 `release-sets/current.json`。远端回滚时指定之前的版本集。生产环境使用可信 HTTPS 入口。摘要用于校验内容完整性，不能代替发布者认证。
+
+### 运行时接入
+
+```csharp
+using var manager = new HotUpdateManager<GameContent>(root, "1.2.3",
+    new[] { "table", "bundle", "asset" }, PrepareGameContentAsync);
+await manager.RestoreAsync(token);
+var status = await manager.UpdateAsync(endpoint, new UpdateOptions(), token);
+var current = manager.Active;
+// 业务需要撤回时调用 await manager.RollbackAsync(token)。
+```
+
+| 机制 | 宿主职责 | 兼容边界 |
+| --- | --- | --- |
+| 分组下载、增量复用、ZIP 回退和 SHA-256 | 选择服务端地址、分组、兼容版本和信任策略 | 旧 MD5 仅用于单组迁移。版本集要求 SHA-256，下载限制按组计算 |
+| `ReleaseView` 和候选工厂 | 从 `DirectoryFor(group)` 读取数据，解析表、检查 Bundle 依赖、加载新 VM 并检查函数。失败时清理半成品 | 工厂返回新的 `IDisposable`，提交前不能修改业务全局状态 |
+| 一次发布 `Active` | 同一次读取使用同一个 `Active`，切换后不再借用旧对象 | 成功后才释放旧实例。清理异常记录在 `LastCleanupError`，不改变已提交结果 |
+| 整套恢复与显式回滚 | 在 Unity 主线程持有管理器。取消操作后先等待任务结束，再 Dispose | 同一路径只允许一个管理器写入。恢复时复验每个文件的摘要和完整运行时，失败时尝试上一套 |
+
+目录由管理器独占。每套数据位于独立目录，仅 `release-selection.json` 指向当前和上一套，校验通过后在同一文件系统上替换。手动回滚离线重建上一套，成功后交换两套选择。失败时保留原选择。恢复失败的损坏版本不会再被选为回滚目标。管理器清理本次失败的候选目录，不自动清理历史版本和进程被强制终止时留下的孤立目录。使用方需预留磁盘空间。该机制不撤销业务代码已产生的网络请求或存档写入。
+
+## UPM 安装与版本兼容
+
+Unity 6000.7 使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.2` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
+
+[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.2) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.2)
+
+将下面的依赖合入项目 `Packages/manifest.json`，保留其余包。只使用 GGLua 时可单独安装。GGHotUpdate.Editor 需要 GGHotUpdate，后者需要显式提供 Transport 和 Versioning 的 Git 来源。可对照 [Demo 清单](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/manifest.json) 与 [依赖锁](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/packages-lock.json)。
 
 ```json
 {
   "dependencies": {
     "com.gonglei.ggframework.ggresource.versioning": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#fb82f48dd87934ad800cc98716f3bf1b920df46a",
     "com.gonglei.ggframework.ggnetwork.transport": "https://github.com/gonglei007/GGFramework-GGNetwork.git?path=/Transport#c9883069717586a478aa5c21b57b15553da566f1",
-    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.1",
+    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.2",
     "com.gonglei.ggframework.gglua": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/Lua#lua-v0.1.0-preview.1",
-    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.1"
+    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.2"
   }
 }
 ```

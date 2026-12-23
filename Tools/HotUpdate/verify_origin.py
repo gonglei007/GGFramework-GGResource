@@ -74,6 +74,28 @@ def verify(root):
             deploy(root, "asset", "v2", origin)
             assert "/content/asset/v2/Hotfix/Reward_HF.lua" in Handler.files
             print("PASS: upload, verify, partial failure, resume, idempotence, rollback and Lua")
+            if (root / "release-sets").is_dir():
+                marker = "/content/release-sets/current.json"
+                deploy(root, "release-sets", "v1", origin)
+                first = Handler.files[marker]
+                start = len(Handler.writes)
+                Handler.fail = "/content/bundle/v2/showcasehotfix-v2"
+                try:
+                    deploy(root, "release-sets", "v2", origin)
+                except RuntimeError as error:
+                    assert "HTTP 500" in str(error)
+                else:
+                    raise AssertionError("Partial set accepted")
+                assert Handler.files[marker] == first
+                Handler.fail = None
+                deploy(root, "release-sets", "v2", origin)
+                assert Handler.files[marker] != first and Handler.writes[-1] == marker
+                assert [p for p in Handler.writes[start:] if p.endswith("/current.json")] == [marker]
+                count = len(Handler.writes)
+                deploy(root, "release-sets", "v2", origin)
+                deploy(root, "release-sets", "v1", origin)
+                assert Handler.writes[count:] == [marker] and Handler.files[marker] == first
+                print("PASS: cross-group upload failure, retry, single pointer and rollback")
         finally:
             server.shutdown()
             thread.join()

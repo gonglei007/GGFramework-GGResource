@@ -36,6 +36,7 @@ namespace GGFramework.GGHotUpdate.Editor
         {
             string source = Path.GetFullPath(build.source).TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
             string group = Segment(build.group), version = Segment(build.version);
+            if (group.Equals("release-sets", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Reserved group");
             string root = Path.GetFullPath(Path.Combine(build.output, group));
             if ((root + Path.DirectorySeparatorChar).StartsWith(source, StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Output inside source");
@@ -110,19 +111,84 @@ namespace GGFramework.GGHotUpdate.Editor
 
         private static void Select(string root, string version)
         {
+            string json = ReadGroup(root, version);
+            ReplaceCurrent(root, json);
+        }
+
+        private static string ReadGroup(string root, string version)
+        {
             string dir = Path.Combine(root, version);
             string json = File.ReadAllText(Path.Combine(dir, "release.json"));
             var info = JsonUtility.FromJson<HotfixResponse>(json).data;
             string list = Path.Combine(dir, "files.txt");
-            if (info.version != version || ContentFile.Digest(list) != info.manifestSha256 ||
+            if (info.group != Path.GetFileName(root) || info.version != version || ContentFile.Digest(list) != info.manifestSha256 ||
                 ContentFile.Parse(File.ReadAllText(list)).Any(f => !f.Matches(Path.Combine(dir, f.path))) ||
                 (!string.IsNullOrEmpty(info.archive) && ContentFile.Digest(Path.Combine(dir, "achieve.zip")) != info.archiveSha256))
                 throw new InvalidDataException("Incomplete release: " + version);
+            return json;
+        }
+
+        // Use immutable release.json files, never a sequence of mutable group/current.json reads.
+        public static string PublishSet(string output, string version, IReadOnlyDictionary<string, string> groups)
+        {
+            string root = Path.Combine(output, "release-sets");
+            Directory.CreateDirectory(root);
+            using var writer = new FileStream(Path.Combine(root, ".publish"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+            if (string.Equals(version, "current", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Reserved set version");
+            string path = Path.Combine(root, Segment(version) + ".json");
+            if (File.Exists(path)) throw new IOException("Release set already exists");
+            var entries = groups.Select(pair =>
+            {
+                string group = Segment(pair.Key);
+                string json = ReadGroup(Path.Combine(output, group), Segment(pair.Value));
+                var info = JsonUtility.FromJson<HotfixResponse>(json).data;
+                info.dataUrlList = info.dataUrlList.Select(url =>
+                    Uri.TryCreate(url, UriKind.Absolute, out _) || url.StartsWith("/", StringComparison.Ordinal)
+                        ? url : "../" + group + "/" + url).ToArray();
+                return info;
+            }).ToArray();
+            var release = new ReleaseSet { version = version, groups = entries };
+            release.Validate();
+            string descriptor = JsonUtility.ToJson(release, true);
+            string temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(temp, descriptor);
+                File.Move(temp, path);
+                ReplaceCurrent(root, descriptor);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+            return path;
+        }
+
+        public static void RollbackSet(string output, string version)
+        {
+            string root = Path.Combine(output, "release-sets");
+            using var writer = new FileStream(Path.Combine(root, ".publish"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+            string json = File.ReadAllText(Path.Combine(root, Segment(version) + ".json"));
+            var release = JsonUtility.FromJson<ReleaseSet>(json);
+            release.Validate();
+            if (release.version != version) throw new InvalidDataException("Wrong release set");
+            foreach (var info in release.groups)
+            {
+                var group = ReadGroup(Path.Combine(output, info.group), info.version);
+                if (JsonUtility.FromJson<HotfixResponse>(group).data.manifestSha256 != info.manifestSha256)
+                    throw new InvalidDataException("Group manifest changed");
+            }
+            ReplaceCurrent(root, json);
+        }
+
+        private static void ReplaceCurrent(string root, string json)
+        {
             string current = Path.Combine(root, "current.json");
             string next = current + "." + Guid.NewGuid().ToString("N");
             File.WriteAllText(next, json);
-            if (File.Exists(current)) File.Replace(next, current, null);
-            else File.Move(next, current);
+            try
+            {
+                if (File.Exists(current)) File.Replace(next, current, null);
+                else File.Move(next, current);
+            }
+            finally { if (File.Exists(next)) File.Delete(next); }
         }
 
         private static string Segment(string s) =>

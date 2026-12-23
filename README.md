@@ -1,6 +1,6 @@
 # GGResource
 
-**热更新公开预览**　[安装与发布指南](documents/hot-update.md) 提供分组更新、旧清单迁移、ZIP 回退、Lua 补丁和差异发布。Demo 通过 UPM 直接引用 [GGHotUpdate](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.1)、[GGLua](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1)、[GGHotUpdate.Editor](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.1) 的 `0.1.0-preview.1` 标签。
+**热更新公开预览**　[安装与发布指南](documents/hot-update.md) 提供配置、AssetBundle 与 Lua 的统一发布、跨组激活和整套回滚。Demo 通过 UPM 直接引用 [GGHotUpdate](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.2)、[GGLua](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1)、[GGHotUpdate.Editor](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.2) 的发布标签。运行时与发布工具为 `0.1.0-preview.2`，GGLua 保持 `0.1.0-preview.1`。
 
 基于 Loxodon Framework 的 Unity 资源管理模块，提供 AssetBundle / Simulation 双路径、异步加载、优先级、缓存和引用计数。
 

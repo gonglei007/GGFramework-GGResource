@@ -1,4 +1,4 @@
-"""Deploy one immutable GGHotUpdate release to a static HTTP PUT origin."""
+"""Deploy one immutable group or a release-sets descriptor to a static HTTP PUT origin."""
 import argparse
 import hashlib
 import http.client
@@ -94,8 +94,39 @@ class Origin:
             raise RuntimeError("Read-back mismatch: " + key)
 
 
-def deploy(root, group, version, origin):
+def plan(root, group, version):
+    """Validate every file before any PUT. A set never moves standalone group pointers."""
+    objects = {}
+    if group == "release-sets":
+        descriptor = Path(root) / group / (segment(version) + ".json")
+        payload = descriptor.read_bytes()
+        release = json.loads(payload)
+        if version.lower() == "current" or release["version"] != version or not release["groups"]:
+            raise ValueError("Invalid release set")
+        names = set()
+        for pinned in release["groups"]:
+            name, rev = pinned["group"], pinned["version"]
+            if name.lower() in names or name.lower() == group:
+                raise ValueError("Duplicate or reserved group")
+            names.add(name.lower())
+            files, key = plan(root, name, rev)
+            expected = json.loads(files[key][0].read_bytes())["data"]
+            expected["dataUrlList"] = [url if urlsplit(url).scheme or url.startswith("/") else f"../{name}/{url}"
+                                       for url in expected["dataUrlList"]]
+            if expected != pinned:
+                raise ValueError("Release set differs from group: " + name)
+            objects.update(files)
+        key = f"{group}/{version}.json"
+        objects[key] = descriptor, hashlib.sha256(payload).hexdigest()
+        return objects, key
     directory, entries = release_files(root, group, version)
+    for name, sha in entries.items():
+        objects[f"{group}/{version}/{name}"] = directory / name, sha
+    return objects, f"{group}/{version}/release.json"
+
+
+def deploy(root, group, version, origin):
+    objects, selected = plan(root, group, version)
     current = group + "/current.json"
     status, tag, previous = origin.request("GET", current)
     if status == 404:
@@ -104,15 +135,15 @@ def deploy(root, group, version, origin):
         condition = {"If-Match": tag}
     else:
         raise RuntimeError("Expected missing pointer or strong ETag")
-    for name, sha in entries.items():
-        key = f"{group}/{version}/{name}"
+    for key, (path, sha) in objects.items():
         code, _, actual = origin.request("GET", key)
         if code == 404:
-            origin.upload(key, directory / name, sha, {"If-None-Match": "*"})
+            origin.upload(key, path, sha, {"If-None-Match": "*"})
         elif code != 200 or actual != sha:
             raise RuntimeError("Immutable object conflict: " + key)
-    if status != 200 or previous != entries["release.json"]:
-        origin.upload(current, directory / "release.json", entries["release.json"], condition)
+    path, sha = objects[selected]
+    if status != 200 or previous != sha:
+        origin.upload(current, path, sha, condition)
 
 
 if __name__ == "__main__":
@@ -125,4 +156,4 @@ if __name__ == "__main__":
         deploy(args.root, args.group, args.version, Origin(args.origin, os.getenv("GG_RELEASE_TOKEN")))
         print("Selected", args.group, args.version)
     else:
-        print("Local verification only", list(release_files(args.root, args.group, args.version)[1]))
+        print("Local verification only", list(plan(args.root, args.group, args.version)[0]))
