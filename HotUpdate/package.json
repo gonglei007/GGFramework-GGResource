@@ -1,11 +1,12 @@
 {
   "name": "com.gonglei.ggframework.gghotupdate",
-  "version": "0.1.0-preview.2",
+  "version": "0.1.0-preview.4",
   "displayName": "GGHotUpdate",
   "unity": "6000.7",
   "dependencies": {
     "com.gonglei.ggframework.ggresource.versioning": "0.1.0-preview.1",
-    "com.gonglei.ggframework.ggnetwork.transport": "0.1.0-preview.5",
+    "com.gonglei.ggframework.ggnetwork.transport": "0.1.0-preview.6",
+    "com.unity.modules.androidjni": "1.0.0",
     "com.unity.modules.jsonserialize": "1.0.0",
     "com.unity.modules.unitywebrequest": "1.0.0"
   }

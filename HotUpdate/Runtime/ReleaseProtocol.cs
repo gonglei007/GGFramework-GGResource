@@ -27,6 +27,8 @@ namespace GGFramework.GGHotUpdate
     public sealed class ReleaseInfo
     {
         public string version, plistName, tablesMD5, manifestSha256, archive, archiveSha256, group;
+        public string deltaFrom, deltaSha256;
+        public long archiveBytes, deltaBytes;
         public string[] dataUrlList, enableClientVersions;
 
         public bool Accepts(string client)
@@ -49,11 +51,22 @@ namespace GGFramework.GGHotUpdate
         public string path, hash;
         public long length;
 
-        public static string Digest(string file, bool legacy = false)
+        public static string Digest(string file, bool legacy = false) =>
+            Digest(file, legacy, default);
+
+        internal static string Digest(string file, bool legacy, System.Threading.CancellationToken token)
         {
             using HashAlgorithm algorithm = legacy ? (HashAlgorithm)MD5.Create() : SHA256.Create();
             using var stream = File.OpenRead(file);
-            return BitConverter.ToString(algorithm.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+            var block = new byte[65536];
+            int read;
+            while ((read = stream.Read(block, 0, block.Length)) > 0)
+            {
+                token.ThrowIfCancellationRequested();
+                algorithm.TransformBlock(block, 0, read, null, 0);
+            }
+            algorithm.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+            return BitConverter.ToString(algorithm.Hash).Replace("-", "").ToLowerInvariant();
         }
 
         public bool Matches(string file) => File.Exists(file) &&

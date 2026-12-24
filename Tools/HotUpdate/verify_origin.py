@@ -1,5 +1,8 @@
 """Round-trip actual editor releases against a local conditional PUT origin."""
 import hashlib
+import json
+import shutil
+import tempfile
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -66,6 +69,26 @@ def verify(root):
             Handler.fail = None
             deploy(root, "table", "v2", origin)
             assert Handler.files[pointer] != baseline
+            info = json.loads(Handler.files[pointer])["data"]
+            # Older descriptors did not publish incremental ZIPs.
+            if info.get("deltaBytes"):
+                delta = Handler.files["/content/table/v2/delta.zip"]
+                assert info["deltaFrom"] == "v1" and len(delta) == info["deltaBytes"]
+                assert hashlib.sha256(delta).hexdigest() == info["deltaSha256"]
+                with tempfile.TemporaryDirectory() as scratch:
+                    directory = Path(scratch) / "table" / "v2"
+                    shutil.copytree(root / "table" / "v2", directory)
+                    before = list(Handler.writes)
+                    for invalid in (delta[:-1], bytes([delta[0] ^ 1]) + delta[1:]):
+                        (directory / "delta.zip").write_bytes(invalid)
+                        try:
+                            deploy(scratch, "table", "v2", origin)
+                        except ValueError as error:
+                            assert str(error) in ("Invalid delta size", "Corrupt file: delta.zip")
+                        else:
+                            raise AssertionError("Broken incremental archive accepted")
+                        assert Handler.writes == before
+                print("PASS: delta baseline, length, digest and rejection before PUT")
             count = len(Handler.writes)
             deploy(root, "table", "v2", origin)
             assert len(Handler.writes) == count

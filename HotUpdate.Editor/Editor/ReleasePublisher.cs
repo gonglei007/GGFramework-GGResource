@@ -46,9 +46,10 @@ namespace GGFramework.GGHotUpdate.Editor
             if (Directory.Exists(release)) throw new IOException("Release already exists: " + release);
             string current = Path.Combine(root, "current.json");
             var previous = new Dictionary<string, string>();
+            string last = null;
             if (File.Exists(current))
             {
-                string last = JsonUtility.FromJson<HotfixResponse>(File.ReadAllText(current)).data.version;
+                last = JsonUtility.FromJson<HotfixResponse>(File.ReadAllText(current)).data.version;
                 previous = ContentFile.Parse(File.ReadAllText(Path.Combine(root, Segment(last), "files.txt")))
                     .ToDictionary(x => x.path, x => x.hash);
             }
@@ -86,6 +87,10 @@ namespace GGFramework.GGHotUpdate.Editor
                     group = group, version = version, plistName = "files.txt", enableClientVersions = build.clients,
                     manifestSha256 = ContentFile.Digest(list), tablesMD5 = ContentFile.Digest(list, true),
                     archive = build.zip ? "achieve.zip" : null,
+                    archiveBytes = build.zip ? new FileInfo(Path.Combine(temp, "achieve.zip")).Length : 0,
+                    deltaFrom = last,
+                    deltaBytes = last != null ? new FileInfo(Path.Combine(temp, "delta.zip")).Length : 0,
+                    deltaSha256 = last != null ? ContentFile.Digest(Path.Combine(temp, "delta.zip")) : null,
                     archiveSha256 = build.zip ? ContentFile.Digest(Path.Combine(temp, "achieve.zip")) : null,
                     dataUrlList = build.mirrors?.Length > 0 ? build.mirrors : new[] { "./" + version + "/" }
                 };
@@ -123,6 +128,8 @@ namespace GGFramework.GGHotUpdate.Editor
             string list = Path.Combine(dir, "files.txt");
             if (info.group != Path.GetFileName(root) || info.version != version || ContentFile.Digest(list) != info.manifestSha256 ||
                 ContentFile.Parse(File.ReadAllText(list)).Any(f => !f.Matches(Path.Combine(dir, f.path))) ||
+                (info.deltaBytes > 0 && (new FileInfo(Path.Combine(dir, "delta.zip")).Length != info.deltaBytes ||
+                    ContentFile.Digest(Path.Combine(dir, "delta.zip")) != info.deltaSha256)) ||
                 (!string.IsNullOrEmpty(info.archive) && ContentFile.Digest(Path.Combine(dir, "achieve.zip")) != info.archiveSha256))
                 throw new InvalidDataException("Incomplete release: " + version);
             return json;

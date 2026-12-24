@@ -29,6 +29,7 @@ namespace GGFramework.GGHotUpdate
                 if (!wanted.Remove(name)) continue;
                 if (entry.Length > limit) throw new InvalidDataException("ZIP exceeds release size");
                 string path = Path.Combine(content, file.path);
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
                 using (var input = entry.Open())
                 using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
                 {

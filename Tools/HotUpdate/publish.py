@@ -36,7 +36,7 @@ def release_files(root, group, version):
     for line in contents.decode("utf-8").splitlines():
         name, sha, length = line.split("|")
         if (any(part in ("", ".", "..") for part in name.split("/")) or "\\" in name or ":" in name
-                or name in entries or name in ("release.json", "files.txt", "achieve.zip")):
+                or name in entries or name in ("release.json", "files.txt", "achieve.zip", "delta.zip")):
             raise ValueError("Invalid file path")
         path = directory / name
         if not path.resolve().is_relative_to(directory.resolve()) or path.stat().st_size != int(length):
@@ -47,7 +47,14 @@ def release_files(root, group, version):
     if info.get("archive"):
         if info["archive"] != "achieve.zip":
             raise ValueError("Unknown archive")
+        if info.get("archiveBytes") and (directory / "achieve.zip").stat().st_size != info["archiveBytes"]:
+            raise ValueError("Invalid archive size")
         entries["achieve.zip"] = info["archiveSha256"]
+    if info.get("deltaBytes"):
+        segment(info["deltaFrom"])
+        if (directory / "delta.zip").stat().st_size != info["deltaBytes"]:
+            raise ValueError("Invalid delta size")
+        entries["delta.zip"] = info["deltaSha256"]
     entries["files.txt"] = info["manifestSha256"]
     entries["release.json"] = hashlib.sha256(descriptor.read_bytes()).hexdigest()
     for name, sha in entries.items():

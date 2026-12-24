@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -74,6 +75,15 @@ namespace GGFramework.GGHotUpdate
     internal sealed class ReleaseSelection
     {
         public ReleasePointer active, previous;
+        public string checksum;
+
+        // Detect a damaged but still syntactically valid pointer. This is not publisher authentication.
+        internal string Checksum()
+        {
+            string text = $"{active.id}:{active.digest}:{previous?.id}:{previous?.digest}";
+            using var sha = SHA256.Create();
+            return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(text)));
+        }
     }
 
     internal sealed class ReleaseSetStore
@@ -93,6 +103,21 @@ namespace GGFramework.GGHotUpdate
             Directory.CreateDirectory(root);
         }
 
+        internal string Root => root;
+
+        // Only delete directories marked by this version of the installer, never preview.2/3 or user folders.
+        internal void Prune(ReleaseSelection keep)
+        {
+            foreach (string path in Directory.EnumerateDirectories(root))
+            {
+                string id = Path.GetFileName(path);
+                if (!Guid.TryParseExact(id, "N", out _) || id == keep.active.id || id == keep.previous?.id ||
+                    (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) continue;
+                string marker = Path.Combine(path, ".gg-owned");
+                if (File.Exists(marker) && File.ReadAllText(marker) == id) Directory.Delete(path, true);
+            }
+        }
+
         internal FileStream Acquire() => new FileStream(selection + ".writer", FileMode.OpenOrCreate,
             FileAccess.Write, FileShare.None);
 
@@ -110,12 +135,37 @@ namespace GGFramework.GGHotUpdate
             return Path.Combine(root, pointer.id);
         }
 
-        internal ReleaseSelection Read()
+        internal static bool IsStorageError(Exception error) =>
+            error is IOException || error is UnauthorizedAccessException;
+
+        internal static bool IsRecoverable(Exception error) =>
+            error is InvalidDataException || IsStorageError(error);
+
+        private static T ReadJson<T>(string file) where T : class
         {
-            if (!File.Exists(selection)) return new ReleaseSelection();
-            var value = JsonUtility.FromJson<ReleaseSelection>(File.ReadAllText(selection));
-            if (string.IsNullOrEmpty(value?.active?.id)) throw new InvalidDataException("Invalid set selection");
+            string json = File.ReadAllText(file);
+            try { return JsonUtility.FromJson<T>(json) ?? throw new InvalidDataException("Empty " + file); }
+            catch (ArgumentException e) { throw new InvalidDataException("Invalid JSON in " + file, e); }
+        }
+
+        private static bool Valid(ReleasePointer pointer) =>
+            Guid.TryParseExact(pointer?.id, "N", out _) && pointer.digest?.Length == 64 &&
+            pointer.digest.All(Uri.IsHexDigit);
+
+        // The mirror contains only a committed selection. Never discover versions by scanning
+        // directories: a process may have stopped after Save and before the atomic commit.
+        internal ReleaseSelection Read(bool backup)
+        {
+            ReleaseSelection value;
+            try { value = ReadJson<ReleaseSelection>(backup ? selection + ".bak" : selection); }
+            catch (FileNotFoundException) { return null; }
+            if (!Valid(value.active)) throw new InvalidDataException("Invalid set selection");
             if (string.IsNullOrEmpty(value.previous?.id)) value.previous = null;
+            else if (!Valid(value.previous) || value.previous.id == value.active.id)
+                throw new InvalidDataException("Invalid previous selection");
+            // preview.2 wrote the same pointers without a checksum.
+            if (!string.IsNullOrEmpty(value.checksum) && value.checksum != value.Checksum())
+                throw new InvalidDataException("Damaged set selection");
             return value;
         }
 
@@ -130,45 +180,86 @@ namespace GGFramework.GGHotUpdate
         internal void Save(ReleasePointer pointer, ReleaseCatalog catalog)
         {
             string path = Path.Combine(PathFor(pointer), ".catalog");
+            File.WriteAllText(Path.Combine(PathFor(pointer), ".gg-owned"), pointer.id);
             Write(path, catalog);
             pointer.digest = ContentFile.Digest(path);
         }
 
         internal ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token)
         {
+            try { return VerifyFiles(pointer, token); }
+            catch (Exception e) when (e is FileNotFoundException || e is DirectoryNotFoundException)
+            {
+                throw new InvalidDataException("Missing release content", e);
+            }
+        }
+
+        private ReleaseCatalog VerifyFiles(ReleasePointer pointer, CancellationToken token)
+        {
             string dir = PathFor(pointer);
             string catalog = Path.Combine(dir, ".catalog");
-            if (!File.Exists(catalog) || ContentFile.Digest(catalog) != pointer.digest)
+            if (ContentFile.Digest(catalog) != pointer.digest)
                 throw new InvalidDataException("Damaged release catalog");
-            var data = JsonUtility.FromJson<ReleaseCatalog>(File.ReadAllText(catalog));
-            if (!Accepts(data.release) || data.contents?.Length != data.release.groups.Length)
+            var data = ReadJson<ReleaseCatalog>(catalog);
+            if (data.release == null || !Accepts(data.release) || data.contents?.Length != data.release.groups.Length)
                 throw new InvalidDataException("Incompatible saved release");
             for (int i = 0; i < data.contents.Length; i++)
             {
                 var info = data.release.groups[i];
                 var installed = data.contents[i];
-                if (installed.version != info.version || installed.files.Length == 0)
+                if (installed?.version != info.version || installed.files == null || installed.files.Length == 0)
                     throw new InvalidDataException("Mismatched group " + info.group);
                 foreach (var file in installed.files)
                 {
                     token.ThrowIfCancellationRequested();
-                    if (!file.Matches(Path.Combine(dir, info.group, ContentFile.SafePath(file.path))))
+                    // File.Exists hides access errors. Let temporary IO failures reach the recovery path.
+                    string path = Path.Combine(dir, info.group, ContentFile.SafePath(file?.path));
+                    if (file.hash?.Length != 64 || new FileInfo(path).Length != file.length ||
+                        !string.Equals(file.hash, ContentFile.Digest(path, false, token), StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException("Damaged group " + info.group);
                 }
             }
             return data;
         }
 
-        // Only this rename makes a set visible on restart. Never rewrite the old selection in place.
-        internal void Select(ReleasePointer active, ReleasePointer previous, CancellationToken token)
+        // Once the primary rename succeeds, cancellation or a mirror error cannot undo it.
+        internal string PrepareSelection(ReleaseSelection value)
         {
-            string temp = selection + "." + Guid.NewGuid().ToString("N");
+            value.checksum = value.Checksum();
+            string path = selection + "." + Guid.NewGuid().ToString("N");
+            try { Write(path, value); return path; }
+            catch { if (File.Exists(path)) File.Delete(path); throw; }
+        }
+
+        internal void Select(string temp)
+        {
+            if (File.Exists(selection)) File.Replace(temp, selection, null);
+            else File.Move(temp, selection);
+        }
+
+        // Also bootstrap a preview.2 installation and heal a missing or stale mirror on reopen.
+        internal Exception Mirror(ReleaseSelection value)
+        {
+            string path = selection + ".bak";
             try
             {
-                Write(temp, new ReleaseSelection { active = active, previous = previous });
+                value.checksum ??= value.Checksum();
+                if (!File.Exists(path) || File.ReadAllText(path) != JsonUtility.ToJson(value))
+                    Replace(path, value, CancellationToken.None);
+            }
+            catch (Exception error) when (IsStorageError(error)) { return error; }
+            return null;
+        }
+
+        private static void Replace(string destination, ReleaseSelection value, CancellationToken token)
+        {
+            string temp = destination + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                Write(temp, value);
                 token.ThrowIfCancellationRequested();
-                if (File.Exists(selection)) File.Replace(temp, selection, null);
-                else File.Move(temp, selection);
+                if (File.Exists(destination)) File.Replace(temp, destination, null);
+                else File.Move(temp, destination);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }

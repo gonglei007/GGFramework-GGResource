@@ -2,9 +2,84 @@
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 
+## preview.4 下载与恢复
+
+GGHotUpdate 和 GGHotUpdate.Editor 使用 `0.1.0-preview.4`，配套 GGNetwork Transport `0.1.0-preview.6`。单组 `UpdateClient` 和版本集 `HotUpdateManager<T>` 共用同一个下载器。Windows 和 Android 使用流式 HTTP 传输，支持 HTTPS 及测试用的回环 HTTP。旧版 FileDownloadClient 仍独立可用。
+
+### 一次更新的顺序
+
+1. 从 Unity 主线程发起更新。先检查版本、授权和已安装内容，逐组读取并核对清单。后台线程计算摘要，比较当前目录、种子文件和缓存。相同 SHA-256 的散文件合并为一次请求。
+2. 分组比较缺失文件的剩余字节数、全量 ZIP 和与当前组版本匹配的增量 ZIP。相同成本优先散文件，已有部分文件且旧清单缺少 ZIP 长度时优先散文件。正常升级无需开启 `PreferFullArchive`。此开关用于主动选择完整 ZIP 的兼容场景。
+3. 按安装副本、缺失对象、归档及保留空间预检磁盘。需要下载时仅调用一次 `Confirm(去重后的文件数, 计划传输字节, token)`。返回 false 时保留当前版本。已知长度会扣除可续传前缀，未知总量为 -1。估算未计入重试或解压失败后的补传，不能当作流量上限。
+4. 归档依次处理，避免两个解压任务同时发布同一个对象。只提取清单列出的缺失文件，检查解压长度和每个文件的摘要。归档不完整、损坏或网络获取失败时并发补齐散文件。授权失败和本地写入错误会中止更新。
+5. 复制到独立候选目录。下载、文件摘要、解压、复制与安装校验在后台执行。业务校验、候选运行时构造和提交前授权仍由宿主控制。任何组失败均不切换，所有组成功后一次提交。取消时等待在途任务退出后再释放目录。
+
+### 断点、重试与空间
+
+| 选项 | 默认值 | 行为 |
+| --- | --- | --- |
+| `Concurrency` | 4 | 1 至 32 个工作任务，跨组共享。实际连接数也受平台和源站限制 |
+| `TimeoutSeconds` | 30 秒 | 单次请求时限，包含响应体读取 |
+| `Retries` / `RetryBudget` | 2 / 16 | 每个对象最多重走两轮镜像。描述符、清单、ZIP 和散文件共享整次更新的追加请求预算，换镜像也计数 |
+| `MetadataBytes` | 8 MiB | 每份入口或清单的上限 |
+| `MaxBytes` / `MaxSetBytes` | 4 / 8 GiB | 单组及整套安装大小上限，传输和解压时另检查每项长度 |
+| `ReserveBytes` | 16 MiB | 预检时保留。Android 用 StatFs，宿主可通过 `AvailableBytes` 指定实际存储卷的可用字节 |
+| `CacheBytes` | 512 MiB | 按最近写入顺序保留对象和断点。开始和结束时清理，0 表示不跨次保留。下载期间的峰值可高于此值 |
+
+- 只有已知长度且有 SHA-256 的对象能续传。私有目录 `.downloads` 按摘要保存 `.part` 与 `.blob`。重新打开管理器仍可用同一路径续传。206 必须精确覆盖剩余区间，200 从头覆盖，416 或分段信息冲突则丢弃断点。无论是否跨镜像，完整摘要通过前都不可复用。命中缓存时再次检查长度和摘要，安装副本与缓存物理隔离。
+- 401/403 立即中止，404 优先换镜像。超时、连接错误、408、429 和 5xx 可切换镜像，重新开始一轮前指数退避并加入抖动。有效的 Retry-After 超过单次时限时停止该轮重试。网络和摘要错误共用预算。响应头超过声明长度时拒收，未知长度也按实际流入的块检查。
+- 新版本集目录只有在框架持有标记、选择记录和备份写入成功且不再属于当前或回滚版本时才回收。迁移自旧版的未标记目录由宿主另行管理。缓存丢失只会导致重新下载。
+- 发布工具将 `archiveBytes`、`deltaFrom`、`deltaBytes`、`deltaSha256` 随描述符发布。上传器在切换入口前验证并上传声明的归档。CDN 应保留原始字节、支持 HTTP Range，并在所有镜像部署相同的不可变内容。即使不支持 Range 也可返回完整 200 响应。
+
+### 显示下载进度
+
+```csharp
+var options = new UpdateOptions
+{
+    Concurrency = 4,
+    Confirm = (count, bytes, token) => ShowDownloadDialogAsync(count, bytes, token),
+    TransferProgress = p => ShowTransfer(p.ReceivedBytes, p.RemainingBytes,
+        p.BytesPerSecond, p.SecondsRemaining, p.ActiveRequests, p.Retries)
+};
+var status = await manager.UpdateAsync(endpoint, options, token);
+```
+
+示例中的两个 UI 方法由宿主提供。在 Unity 主线程调用时，进度在入口、传输期间约每 100 ms 及成功结束时回调。`PlannedBytes` 是确认时的估算，`ReceivedBytes` 是本轮实际接收的载荷，包含重传，不含清单。速度为本轮平均值，剩余秒数无法估算时为 null。下载结束后仍须等待更新结果再切换界面。
+
+## preview.3 启动恢复与授权
+
+以下恢复规则自 preview.3 起生效。线上总清单、分组清单及单组客户端协议保持兼容。客户端升级后沿用原来的持久化根目录，传入**新客户端版本**。业务必须在候选工厂中完成数据、资源和脚本的组合校验。
+
+```csharp
+using var manager = new HotUpdateManager<GameContent>(root, clientVersion,
+    new[] { "table", "bundle", "asset" }, PrepareGameContentAsync, IsTrustedGroup);
+bool restored = await manager.RestoreAsync(token);
+if (manager.RecoveryError != null) LogRecovery(manager.RecoveryError);
+// 即使 restored 为 false，也可以继续检查远端。只需在线更新时可直接调用 UpdateAsync。
+var status = await manager.UpdateAsync(endpoint, options, token);
+var current = manager.Active;
+if (current == null) ShowRepairOrBuiltInContent();
+else ShowLobby(current.Runtime);
+```
+
+示例中的业务方法由宿主实现。管理器生命周期要覆盖所有读取者。网络异常和取消仍会向调用者抛出，宿主应在捕获网络错误后检查 `Active`，有可用版本时按业务策略进入离线模式。不要把取消当成损坏。没有任何可用版本时由宿主选择内置内容、重试或修复界面。
+
+| 情形 | 恢复或提交行为 |
+| --- | --- |
+| 第一次运行或没有可恢复的本地版本 | `RestoreAsync` 返回 false。无缓存时 `RecoveryError` 为空。当前与上一套都失败时可通过 `AggregateException` 查看两个原因。`UpdateAsync` 继续获取总清单，安装成功后不把失效版本留作回滚目标 |
+| 升级 APK 后缓存不兼容 | 逐套检查要求的分组和客户端范围。未通过的版本不会进入工厂。若远端也不兼容，返回 `Incompatible`，不会凭空创建运行时 |
+| 主选择记录缺失、截断或校验失败 | 读取同目录的 `release-selection.json.bak`，重新校验目录、文件、兼容性、授权及运行时，成功后修复主记录。两份都失效时不扫描目录，避免误激活未提交的候选 |
+| 当前内容永久损坏、上一套有效 | 整套回退，剔除已损坏的指针。修复写入失败时仍可使用通过检查的运行时，`IsMemoryOnly` 为 true，`PersistenceError` 记录失败原因。下次冷启动重新尝试 |
+| 临时读失败、访问受限或策略拒绝 | 可临时使用获准的上一套，标记 `IsMemoryOnly`，磁盘选择保持不变。下次重开重新验证原选择。内容校验失败请用 `InvalidDataException` 表示，临时文件故障请保留 `IOException` |
+| 在线安装或显式回滚 | 必须持久化主记录后才切换 `Active`。写入失败抛出异常并释放候选。成功后才刷新镜像，镜像写失败记入 `PersistenceError`，主提交仍然有效 |
+
+**选择记录与迁移**　新记录的校验和覆盖当前及上一套的目录 ID 和目录清单摘要。写入临时文件并刷新后在同一文件系统内替换。主记录是提交点，备份是最近一次成功写出的镜像。两次写之间发生中断，主记录优先。成功恢复主记录时会补建或刷新镜像，包括只有一份且没有校验和的 preview.2 记录。若旧记录已经损坏且还没有备份，需联网重装。安装或修复均需能取得单写者租约，磁盘完全不可访问时无法保证启动。
+
+**授权的生效范围**　优先在创建管理器时传入 `Func<ReleaseInfo, bool>`。该策略与最近一次非空的 `UpdateOptions.Authorize` 同时生效。后者在本次更新的本地恢复前生效，同一实例后续回滚也会沿用。重启时需要重新提供策略。回调应只读、无副作用，允许重复调用。远端在下载前检查，所有新激活在构建运行时之前和提交之前复查，任一组拒绝即拒绝整套。已运行的对象不会因策略变化自动退出，需宿主安排安全切换。文件摘要和本地记录校验和仅用于检测损坏，发布者信任仍由宿主配置。
+
 ## 跨分组版本集
 
-GGHotUpdate 和 GGHotUpdate.Editor 的跨组版本为 `0.1.0-preview.2`，GGLua 仍使用已发布的 preview.1。版本集要求所有分组共同准备、共同提交。单组 `UpdateClient`、原有发布目录和 Lua 补丁 API 继续可用。
+GGHotUpdate 和 GGHotUpdate.Editor 从 `0.1.0-preview.2` 起支持跨组更新，GGLua 仍使用已发布的 preview.1。版本集要求所有分组共同准备、共同提交。单组 `UpdateClient`、原有发布目录和 Lua 补丁 API 继续可用。
 
 ```mermaid
 flowchart TD
@@ -50,18 +125,20 @@ var current = manager.Active;
 
 | 机制 | 宿主职责 | 兼容边界 |
 | --- | --- | --- |
-| 分组下载、增量复用、ZIP 回退和 SHA-256 | 选择服务端地址、分组、兼容版本和信任策略 | 旧 MD5 仅用于单组迁移。版本集要求 SHA-256，下载限制按组计算 |
+| 分组下载、增量复用、ZIP 回退和 SHA-256 | 选择服务端地址、分组、兼容版本和信任策略 | 旧 MD5 仅用于单组迁移。版本集要求 SHA-256，同时限制单组和整套安装大小 |
 | `ReleaseView` 和候选工厂 | 从 `DirectoryFor(group)` 读取数据，解析表、检查 Bundle 依赖、加载新 VM 并检查函数。失败时清理半成品 | 工厂返回新的 `IDisposable`，提交前不能修改业务全局状态 |
 | 一次发布 `Active` | 同一次读取使用同一个 `Active`，切换后不再借用旧对象 | 成功后才释放旧实例。清理异常记录在 `LastCleanupError`，不改变已提交结果 |
 | 整套恢复与显式回滚 | 在 Unity 主线程持有管理器。取消操作后先等待任务结束，再 Dispose | 同一路径只允许一个管理器写入。恢复时复验每个文件的摘要和完整运行时，失败时尝试上一套 |
 
-目录由管理器独占。每套数据位于独立目录，仅 `release-selection.json` 指向当前和上一套，校验通过后在同一文件系统上替换。手动回滚离线重建上一套，成功后交换两套选择。失败时保留原选择。恢复失败的损坏版本不会再被选为回滚目标。管理器清理本次失败的候选目录，不自动清理历史版本和进程被强制终止时留下的孤立目录。使用方需预留磁盘空间。该机制不撤销业务代码已产生的网络请求或存档写入。
+目录由管理器独占。每套数据位于独立目录，主记录 `release-selection.json` 指向当前和上一套，校验通过后在同一文件系统上替换。手动回滚离线重建上一套，成功后交换两套选择。失败时保留原选择。恢复失败的损坏版本不会再被选为回滚目标。管理器清理本次失败的候选目录，preview.4 还会在成功提交及备份后回收带有框架标记的过期目录。使用方需预留磁盘空间。该机制不撤销业务代码已产生的网络请求或存档写入。
 
 ## UPM 安装与版本兼容
 
-Unity 6000.7 使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.2` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
+配套 [Transport 0.1.0-preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)。Demo 通过 UPM Git 标签直接引用三个新版包。
 
-[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.2) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.2)
+Unity 6000.7 使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.4` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
+
+[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.4) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.4)
 
 将下面的依赖合入项目 `Packages/manifest.json`，保留其余包。只使用 GGLua 时可单独安装。GGHotUpdate.Editor 需要 GGHotUpdate，后者需要显式提供 Transport 和 Versioning 的 Git 来源。可对照 [Demo 清单](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/manifest.json) 与 [依赖锁](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/packages-lock.json)。
 
@@ -69,10 +146,10 @@ Unity 6000.7 使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.2` 及
 {
   "dependencies": {
     "com.gonglei.ggframework.ggresource.versioning": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#fb82f48dd87934ad800cc98716f3bf1b920df46a",
-    "com.gonglei.ggframework.ggnetwork.transport": "https://github.com/gonglei007/GGFramework-GGNetwork.git?path=/Transport#c9883069717586a478aa5c21b57b15553da566f1",
-    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.2",
+    "com.gonglei.ggframework.ggnetwork.transport": "https://github.com/gonglei007/GGFramework-GGNetwork.git?path=/Transport#transport-v0.1.0-preview.6",
+    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.4",
     "com.gonglei.ggframework.gglua": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/Lua#lua-v0.1.0-preview.1",
-    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.2"
+    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.4"
   }
 }
 ```
@@ -87,7 +164,7 @@ Unity 6000.7 使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.2` 及
 
 ## 运行时
 
-在 Unity 主线程调用。每个组使用独立的版本目录，按项目需要将下列步骤放进 GGClient 的 StartupStage。界面用 Progress 更新阶段和文件数，Confirm 接收缺失文件数和未压缩字节数，旧清单未提供尺寸时为 -1。取消或失败时调用方可读取之前的版本并决定是否进大厅。若业务要求两组同时切换，需要另外协调组间版本。
+在 Unity 主线程调用。每个组使用独立的版本目录，按项目需要将下列步骤放进 GGClient 的 StartupStage。界面用 Progress 更新阶段和文件数，Confirm 接收缺失文件数和未压缩字节数，旧清单未提供尺寸时为 -1。取消或失败时调用方可读取之前的版本并决定是否进大厅。需要多组同时切换时，使用上文的 HotUpdateManager。
 
 ```csharp
 using GGFramework.GGHotUpdate;
@@ -110,9 +187,9 @@ if (result.Status == UpdateStatus.Installed || result.Status == UpdateStatus.Cur
 ### WJSanGuo2 兼容
 
 - 静态入口发 GET。传入第五个参数 `HotfixQuery` 时对指定的 GetHotfixInfo 路由发 JSON POST，字段为 `deviceId/channel/version/platform/group/clientLang/branch`。版本和组必须与客户端实例匹配。项目专属签名、路由封装和设备信息来源仍由接入方提供。
-- 识别 `code=200`、`data.plistName`、`enableClientVersions`、`version`、`dataUrlList`、`tablesMD5`，三段版本逐段匹配通配符。按顺序尝试镜像。客户端支持 HTTPS 和回环 HTTP，旧 HTTP 源站需要在接入层升级。默认使用 SHA-256，旧版 `/路径|MD5[|长度]` 需显式打开 `AllowLegacyMd5`，只用于可信的历史内容迁移。旧表组默认尝试 `achieve.zip`，解压或校验失败逐文件补齐。缺少清单摘要的旧格式不能验证发布者，Lua 内容应使用可信入口及独立校验策略。
+- 识别 `code=200`、`data.plistName`、`enableClientVersions`、`version`、`dataUrlList`、`tablesMD5`，三段版本逐段匹配通配符。按顺序尝试镜像。客户端支持 HTTPS 和回环 HTTP，旧 HTTP 源站需要在接入层升级。默认使用 SHA-256，旧版 `/路径|MD5[|长度]` 需显式打开 `AllowLegacyMd5`，只用于可信的历史内容迁移。旧表组在首次多文件安装时可尝试 `achieve.zip`，解压或校验失败逐文件补齐。缺少清单摘要的旧格式不能验证发布者，Lua 内容应使用可信入口及独立校验策略。
 - 每次获取清单并比对文件内容，修复同版本、同长度的损坏。校验后用 BundleVersionStore 整组切换，未列入新清单的文件留在旧快照。重启检查继承 Version Store 的清单和文件尺寸规则。新版本只允许非空普通文件，路径使用正斜线。每组只允许一个写入者。
-- 可用 `Authorize` 校验发布策略，例如对照受信任配置中的清单摘要。摘要本身不能证明来源。写入前的文件大小检查与激活时的哈希校验同步执行，大型项目需评估主线程时间、下载临时空间与回退版本空间。
+- 可用 `Authorize` 校验发布策略，例如对照受信任配置中的清单摘要。摘要本身不能证明来源。激活前会在后台校验内容。业务工厂、UI 和提交仍需评估主线程耗时。
 
 ### Lua 适配
 
@@ -136,7 +213,7 @@ Demo 的 `LuaInject` 兼容旧生成绑定，`ReleaseExercise` 以原有 ToLua �
 ```
 
 1. 使用菜单 **GGFramework → Hot Update → Publish release from JSON**，或 Unity 参数 `-batchmode -quit -executeMethod GGFramework.GGHotUpdate.Editor.ReleasePublisher.Build -ggRelease config.json`。默认镜像地址相对组入口，也可传入已含版本目录的 `mirrors` 数组。Unity 生成的 .meta 会跳过。
-2. `table/v2/` 存放完整内容、`files.txt`、`release.json`、`delta.zip`、`removed.txt` 以及选配的 `achieve.zip`。增量 ZIP 和删除列表供构建系统使用。客户端从清单计算自身差异，可跨版本更新。局部重发可以重复上传同一份产物，不能覆盖同一版本的不同内容。
+2. `table/v2/` 存放完整内容、`files.txt`、`release.json`、`delta.zip`、`removed.txt` 以及选配的 `achieve.zip`。preview.4 可直接下载匹配的增量 ZIP，删除列表保留给构建系统。客户端从清单计算自身差异，可跨版本更新。局部重发可以重复上传同一份产物，不能覆盖同一版本的不同内容。
 3. `python Tools/HotUpdate/publish.py Build/Releases table v2 https://origin.example.com/game` 默认只做本地校验。显式添加 `--apply` 才会上传。按需通过环境变量 `GG_RELEASE_TOKEN` 提供 Bearer 令牌。源站需支持 GET、PUT、If-None-Match、If-Match 和强 ETag。不可变对象逐个上传回读，最后更新 `table/current.json`，并对入口设置 no-cache。仅上传运行时需要的文件。源站和 CDN 的路径前缀须一致。
 4. 本地使用 `ReleasePublisher.Rollback(output,"table","v1")`。远程回滚用同一发布命令选择之前的 v1。发布失败后如入口写入已发生，需先检查源站 current.json 再重试。具体 CDN 的刷新、预热、鉴权与渠道上线审批由发布环境配置。
 5. `python -B Tools/HotUpdate/verify_origin.py ../GGFramework-Demo/unity_project/Assets/StreamingAssets/ShowcaseBundles/Releases` 用本地 HTTP 服务验证真实构建产物，包含模拟上传中断及回滚。

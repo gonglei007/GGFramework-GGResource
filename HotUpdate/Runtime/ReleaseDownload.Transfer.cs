@@ -1,0 +1,187 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using GGFramework.GGNetwork.Transport;
+
+namespace GGFramework.GGHotUpdate
+{
+    public sealed class DownloadProgress
+    {
+        public long PlannedBytes { get; internal set; }
+        public long ReceivedBytes { get; internal set; }
+        public long RemainingBytes { get; internal set; }
+        public double BytesPerSecond { get; internal set; }
+        public double? SecondsRemaining { get; internal set; }
+        public int ActiveRequests { get; internal set; }
+        public int Retries { get; internal set; }
+    }
+
+    // One budget for the descriptor, manifests, archives, integrity failures and all mirrors.
+    internal sealed partial class ReleaseDownload : IDisposable
+    {
+        private readonly UpdateOptions options;
+        private readonly CancellationToken token;
+        private readonly string cache;
+        private readonly Uri endpoint;
+        private readonly RangeTransport transport = new RangeTransport();
+        private readonly Stopwatch clock = new Stopwatch();
+        private readonly Random jitter = new Random();
+        private long planned, received, remaining;
+        private int retries, active;
+        private bool unknown;
+        internal Exception CleanupError { get; private set; }
+
+        internal ReleaseDownload(string root, Uri endpoint, UpdateOptions options, CancellationToken token)
+        {
+            this.options = options;
+            this.token = token;
+            this.endpoint = endpoint;
+            cache = Path.Combine(root, ".downloads");
+            Directory.CreateDirectory(cache);
+        }
+
+        public void Dispose() => transport.Dispose();
+
+        internal async Task Trim()
+        {
+            try
+            {
+                await Task.Run(() =>
+                {
+                    var files = new DirectoryInfo(cache).GetFiles().OrderByDescending(f => f.LastWriteTimeUtc);
+                    long available = options.CacheBytes;
+                    foreach (var file in files)
+                    {
+                        if (file.Extension != ".blob" && file.Extension != ".part" &&
+                            file.Extension != ".tmp") continue;
+                        if (file.Extension == ".tmp" || file.Length > available) file.Delete();
+                        else available -= file.Length;
+                    }
+                });
+            }
+            catch (Exception e) when (ReleaseSetStore.IsStorageError(e)) { CleanupError = e; }
+        }
+
+        internal async Task<string> Descriptor(byte[] post = null)
+        {
+            await Trim();
+            return await Task.Run(() => Text(new[] { endpoint }, "descriptor", null, post), token);
+        }
+
+        private async Task<string> Text(Uri[] uris, string name, string digest, byte[] post = null)
+        {
+            string temp = Path.Combine(cache, Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                await Fetch(uris, name, temp, digest, -1, options.MetadataBytes, false, post);
+                return File.ReadAllText(temp);
+            }
+            finally { File.Delete(temp); }
+        }
+
+        private static Uri[] Paths(Uri[] mirrors, string path)
+        {
+            string relative = string.Join("/", ContentFile.SafePath(path).Split('/').Select(Uri.EscapeDataString));
+            return mirrors.Select(m => new Uri(m, relative)).ToArray();
+        }
+
+        private async Task Fetch(Uri[] urls, string label, string part, string hash, long length,
+            long limit, bool payload, byte[] post = null)
+        {
+            bool resumable = length > 0 && hash?.Length == 64;
+            int index = 0, extra = 0;
+            long credited = resumable && payload ? length - Needed(hash, length) : 0;
+            void Record(int count)
+            {
+                Interlocked.Add(ref received, count);
+                credited += count;
+                Interlocked.Add(ref remaining, -count);
+            }
+            for (;;)
+            {
+                token.ThrowIfCancellationRequested();
+                long offset = resumable && File.Exists(part) ? new FileInfo(part).Length : 0;
+                if (resumable && offset >= length)
+                {
+                    if (offset == length && Matches(part, hash, token))
+                    {
+                        if (payload) Interlocked.Add(ref remaining, credited - length);
+                        return;
+                    }
+                    File.Delete(part);
+                    offset = 0;
+                }
+                if (payload) Interlocked.Add(ref remaining, credited - offset);
+                credited = offset;
+                try
+                {
+                    Interlocked.Increment(ref active);
+                    try
+                    {
+                        await transport.ReceiveAsync(urls[index], part, offset, length, limit, options.TimeoutSeconds,
+                            token, payload ? (Action<int>)Record : null, post);
+                    }
+                    finally { Interlocked.Decrement(ref active); }
+                    if (!string.IsNullOrEmpty(hash) && !Matches(part, hash, token))
+                        throw new TransferFailure("Digest mismatch", 200, true);
+                    return;
+                }
+                catch (TransferFailure error)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (error.DiscardPartial || !resumable) File.Delete(part);
+                    int status = error.Status;
+                    if (status == 401 || status == 403)
+                        throw new UnauthorizedAccessException("Authorization rejected for " + label, error);
+                    bool transient = status == 0 || status == 408 || status == 429 || status >= 500;
+                    bool nextMirror = urls.Length > 1 && index + 1 < urls.Length;
+                    bool retryable = transient || error.DiscardPartial;
+                    if ((!nextMirror && (!retryable || extra >= options.Retries)) || !TakeRetry())
+                        throw new IOException("Transfer failed (" + error.Message + "): " + label, error);
+                    if (nextMirror) index++;
+                    else { extra++; index = 0; }
+                    if (!nextMirror && transient)
+                    {
+                        int noise;
+                        lock (jitter) noise = jitter.Next(100);
+                        var delay = TimeSpan.FromMilliseconds(Math.Min(5000, 250 * (1 << (extra - 1))) + noise);
+                        if (error.RetryAfter > delay) delay = error.RetryAfter.Value;
+                        if (delay.TotalSeconds > options.TimeoutSeconds)
+                            throw new IOException("Retry-After exceeds timeout: " + label, error);
+                        await Task.Delay(delay, token);
+                    }
+                }
+            }
+        }
+
+        private bool TakeRetry()
+        {
+            lock (jitter)
+            {
+                if (retries >= options.RetryBudget) return false;
+                retries++;
+                return true;
+            }
+        }
+
+        private static bool Matches(string path, string sha, CancellationToken ct) =>
+            string.Equals(ContentFile.Digest(path, sha.Length == 32, ct), sha, StringComparison.OrdinalIgnoreCase);
+
+        private void Notify(bool finished)
+        {
+            if (options.TransferProgress == null) return;
+            long bytes = Interlocked.Read(ref received);
+            long left = finished ? 0 : unknown ? -1 : Math.Max(0, Interlocked.Read(ref remaining));
+            double rate = bytes / Math.Max(0.001, clock.Elapsed.TotalSeconds);
+            options.TransferProgress(new DownloadProgress
+            {
+                PlannedBytes = unknown ? -1 : planned, ReceivedBytes = bytes, RemainingBytes = left,
+                BytesPerSecond = rate, SecondsRemaining = left == 0 ? 0 : rate > 0 && left > 0 ? left / rate : (double?)null,
+                ActiveRequests = Volatile.Read(ref active), Retries = Volatile.Read(ref retries)
+            });
+        }
+    }
+}
