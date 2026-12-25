@@ -4,6 +4,18 @@
 
 [安装与发布指南](documents/hot-update.md) 介绍整套激活、离线回滚和启动恢复。GGHotUpdate [运行时](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.5) 和 [发布工具](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.5) 均为 `0.1.0-preview.5`，配套 [Transport preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)，支持跨组并发控制、断点续传和增量 ZIP。GGLua 沿用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1)。
 
+[统一热更新架构图](documents/hot-update.md#统一热更新架构图) · [热更新原理图](documents/hot-update.md#热更新原理图) · [在线交互体验](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html)
+
+<details>
+<summary>展开 preview.5 两张图，点击查看高清原图</summary>
+
+<p align="center">
+  <a href="https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-architecture-preview5.png"><img src="https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-architecture-preview5.png" width="400" alt="GGHotUpdate preview.5 统一热更新架构图，从分组发布、候选目录清理到整套提交"></a>
+  <a href="https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-principle-preview5.png"><img src="https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-principle-preview5.png" width="400" alt="GGHotUpdate preview.5 热更新原理图，对照 v1 升级到 v2、临时回退和回滚持久化"></a>
+</p>
+
+</details>
+
 基于 Loxodon Framework 的 Unity 资源管理模块，提供 AssetBundle / Simulation 双路径、异步加载、优先级、缓存和引用计数。
 
 [![Unity 工程 6000.7.0f1](https://img.shields.io/badge/Unity_project-6000.7.0f1-222222?logo=unity)](https://github.com/gonglei007/GGFramework-GGResource/blob/main/GGResource/ProjectSettings/ProjectVersion.txt) [![Groups v0.1.0-preview.2](https://img.shields.io/badge/Groups-v0.1.0--preview.2-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/groups-v0.1.0-preview.2) [![Native Bundles v0.1.0-preview.1](https://img.shields.io/badge/Native%20Bundles-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/nativebundles-v0.1.0-preview.1) [![Version Store v0.1.0-preview.1](https://img.shields.io/badge/Version%20Store-v0.1.0--preview.1-2563eb)](https://github.com/gonglei007/GGFramework-GGResource/tree/versioning-v0.1.0-preview.1)
@@ -168,6 +180,7 @@ flowchart LR
 
 ## 文档
 
+* [统一热更新、启动恢复与整套回滚](documents/hot-update.md)
 * [如何快速接入?](documents/quickstart.md)
 * [技术手册](documents/manual.md)
 * [普通 AssetBundle 加载后端](documents/native-bundle-loader.md)

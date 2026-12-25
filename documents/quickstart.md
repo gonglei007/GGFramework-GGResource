@@ -102,6 +102,8 @@ streamingAssetsPath + BundleSetting.ManifestFilename  // 只读目录（兜底�
 
 ### 发布完整热更版本
 
+以下步骤用 `BundleVersionStore` 管理单套 Bundle。若配置表、Bundle 与 Lua 需要一起生效，请看 GGHotUpdate preview.5 的[统一热更新架构图](hot-update.md#统一热更新架构图)和[热更新原理图](hot-update.md#热更新原理图)，或[在线演示跨组激活](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#upgrade)。
+
 在完整 GGResource 工程中，使用 `GGFramework.GGResource.BundleVersionStore.OpenDefault()` 获取 Loxodon 适配后的默认版本库。它与旧 Bundle 目录相邻，默认位于 `persistentDataPath/bundles-versions`。独立接入时，由调用方提供根目录、清单文件名和解析函数。 [独立包接入](../GGResource/Packages/com.gonglei.ggframework.ggresource.versioning/README.md)
 
 1. 在发布端计算 Loxodon 清单及清单列出的每个 Bundle 文件的 SHA-256。摘要表使用清单中的相对路径为键，包括清单本身。客户端从可信的发布元数据获取这张表。

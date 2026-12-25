@@ -6,6 +6,22 @@
 
 运行时和编辑器包已同步至 `0.1.0-preview.5`，沿用 Transport `0.1.0-preview.6` 和 Versioning `0.1.0-preview.1`。在 Unity 里请按[安装示例](#upm-安装与版本兼容)同时升级两个包。切勿将开发归档与旧版编辑器混用。
 
+### 统一热更新架构图
+
+发布端用一份版本集清单指定哪些分组一起生效。冷启动先由 [ReleaseSetStore](../HotUpdate/Runtime/ReleaseSet.cs) 核对目录引用，再由 [HotUpdateManager](../HotUpdate/Runtime/HotUpdateManager.cs) 恢复运行时。需要换版时，三组候选通过校验并提交主记录后才一起切换。
+
+[![GGHotUpdate preview.5 统一热更新架构图，从分组发布、候选目录清理到整套提交](https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-architecture-preview5.png)](https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-architecture-preview5.png)
+
+[高清 PNG](https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-architecture-preview5.png) · [SVG 源文件](https://github.com/gonglei007/GGFramework-Docs/blob/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-architecture-preview5.svg) · [演示候选目录清理](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#cleanup) · [对照备份不可读](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#defer)
+
+### 热更新原理图
+
+图中从 v1 升级到 v2 后，再模拟 v2 暂时不可用。对照运行时和磁盘首选两列，观察主记录写入失败与仅备份失败的区别。129 KiB 是交互页中扣除缓存与断点后的示例计划量。
+
+[![GGHotUpdate preview.5 热更新原理图，对照 v1 升级到 v2、临时回退和回滚持久化](https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-principle-preview5.png)](https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-principle-preview5.png)
+
+[高清 PNG](https://raw.githubusercontent.com/gonglei007/GGFramework-Docs/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-principle-preview5.png) · [SVG 源文件](https://github.com/gonglei007/GGFramework-Docs/blob/d78b05f6dea1c02ef80607a8ef3630d7fa8e67b9/images/hot-update-principle-preview5.svg) · [演示临时回退](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#fallback) · [演示回滚持久化](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#persist)
+
 ### 离线回退与在线确认
 
 假设选择记录为 v2 / v1。临时 I/O 故障或宿主拒绝 v2 时，允许本次离线运行 v1，并保留原选择记录。此时 `IsMemoryOnly` 为真。
