@@ -34,6 +34,9 @@ namespace GGFramework.GGHotUpdate
         private long planned, received, remaining;
         private int retries, active;
         private bool unknown;
+        internal long PayloadBytes => Interlocked.Read(ref received);
+        internal int Retries => Volatile.Read(ref retries);
+        internal long ElapsedMilliseconds => clock.ElapsedMilliseconds;
         internal Exception CleanupError { get; private set; }
 
         internal ReleaseDownload(string root, Uri endpoint, UpdateOptions options, CancellationToken token)

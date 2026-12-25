@@ -63,6 +63,7 @@ namespace GGFramework.GGHotUpdate
     {
         public ReleaseSet release;
         public Installation[] contents;
+        public string proof;
     }
 
     [Serializable]
@@ -286,7 +287,7 @@ namespace GGFramework.GGHotUpdate
             return null;
         }
 
-        private static void Replace(string destination, ReleaseSelection value, CancellationToken token)
+        internal static void Replace(string destination, object value, CancellationToken token)
         {
             string temp = destination + "." + Guid.NewGuid().ToString("N");
             try

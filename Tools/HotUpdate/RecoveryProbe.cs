@@ -6,6 +6,27 @@ string root = args[0], phase = args[1];
 var store = new ReleaseSetStore(root, "1.2.3", new[] { "table" });
 using var lease = store.Acquire();
 
+if (phase.StartsWith("protected-"))
+{
+    var policy = UnityEngine.JsonUtility.FromJson<ReleaseProtection>(File.ReadAllText(Path.Combine(root, "keys.json")));
+    var safety = new ReleaseSafety(root, policy, (stage, version, reason) => Console.WriteLine(stage + " " + version));
+    var grant = safety.Accept(File.ReadAllText(Path.Combine(root, "signed.json")), out bool eligible);
+    if (!eligible || grant.version != "s1" || !safety.Blocked("old")) throw new Exception("Unexpected signed grant");
+    if (phase == "protected-recover")
+    {
+        if (!safety.Blocked("s1")) throw new Exception("Failed startup was not quarantined");
+        return;
+    }
+    safety.Begin(grant.version);
+    if (phase == "protected-confirm")
+    {
+        safety.Finish(grant.version, true);
+        if (!safety.Healthy(grant.version)) throw new Exception("Confirmation missing");
+        return;
+    }
+    Environment.Exit(77);
+}
+
 if (phase == "recover")
 {
     store.RecoverPending(null, default);

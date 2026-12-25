@@ -1,5 +1,9 @@
 """Deploy one immutable group or a release-sets descriptor to a static HTTP PUT origin."""
 import argparse
+import base64
+import subprocess
+import tempfile
+import time
 import hashlib
 import http.client
 import json
@@ -87,12 +91,24 @@ class Origin:
         finally:
             conn.close()
 
+    def read_grant(self, key, tag):
+        conn = self.connection(self.host, timeout=60)
+        try:
+            conn.request("GET", self.prefix + "/" + quote(key), headers={**self.headers, "If-Match": tag})
+            response = conn.getresponse()
+            if response.status != 200 or response.getheader("ETag") != tag:
+                raise RuntimeError("Pointer changed during preflight")
+            envelope = json.loads(response.read(8 * 1024 * 1024 + 1))
+            return json.loads(base64.b64decode(envelope["payload"], validate=True))
+        finally:
+            conn.close()
+
     def upload(self, key, path, sha, condition):
         with path.open("rb") as data:
             status, _, _ = self.request("PUT", key, data, {
                 **condition, "Content-Length": str(path.stat().st_size),
                 "Content-Type": "application/json" if key.endswith(".json") else "application/octet-stream",
-                "Cache-Control": "no-cache" if key.endswith("/current.json") else "public,max-age=31536000,immutable",
+                "Cache-Control": "no-cache" if key in ("release-sets/protected.json",) or key.endswith("/current.json") else "public,max-age=31536000,immutable",
             })
         if status not in (200, 201, 204):
             raise RuntimeError(f"PUT {key}: HTTP {status}")
@@ -115,6 +131,82 @@ def normalized_group(info):
     return result
 
 
+def validate_targets(release, clients=(), groups=()):
+    """Reject an unusable set before contacting an origin."""
+    if groups and set(groups) != {g["group"] for g in release["groups"]}:
+        raise ValueError("Required groups differ from the release")
+    possible = {("*", "*", "*")}
+    for info in release["groups"]:
+        patterns = info.get("enableClientVersions")
+        if not isinstance(patterns, list) or not patterns or any(
+                not isinstance(p, str) or not re.fullmatch(r"(?:[0-9]+|\*)(?:\.(?:[0-9]+|\*)){2}", p)
+                for p in patterns):
+            raise ValueError("Invalid client patterns")
+        possible = {tuple(b if a == "*" else a for a, b in zip(left, right))
+                    for left in possible for right in (p.split(".") for p in patterns)
+                    if all(a == "*" or b == "*" or a == b for a, b in zip(left, right))}
+        if not possible:
+            raise ValueError("No common client version")
+    for client in clients:
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", client) or not any(
+                all(a == "*" or a == b for a, b in zip(pattern, client.split("."))) for pattern in possible):
+            raise ValueError("Unsupported target client: " + client)
+
+
+def sign_set(release, *, key, key_id, channel, platform, sequence, expires, revoked, rollout, openssl):
+    if not 0 < sequence < 2**63 or not time.time() < expires < 2**63 or not 0 <= rollout <= 100:
+        raise ValueError("Invalid grant limits")
+    if release["version"] in revoked or len(set(revoked)) != len(revoked):
+        raise ValueError("Invalid withdrawal list")
+    for value in [key_id, channel, platform, *revoked]:
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", value) or value.endswith("."):
+            raise ValueError("Invalid grant identifier")
+    grant = dict(keyId=key_id, channel=channel, platform=platform, sequence=sequence,
+                 expiresUtc=expires, revoked=sorted(revoked), rollout=rollout, release=release)
+    data = json.dumps(grant, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+    # Keep signing material outside the artifact tree. OpenSSL signs bytes, never a re-serialized runtime object.
+    def run(*args, body=None):
+        return subprocess.run([openssl, *args], input=body, stdout=subprocess.PIPE, check=True).stdout
+    public = run("rsa", "-in", str(key), "-pubout")
+    signature = run("dgst", "-sha256", "-sign", str(key), body=data)
+    if len(signature) < 256:
+        raise ValueError("An RSA signing key of at least 2048 bits is required")
+    with tempfile.TemporaryDirectory() as directory:
+        pem, sig = Path(directory) / "pub.pem", Path(directory) / "sig"
+        pem.write_bytes(public)
+        sig.write_bytes(signature)
+        run("dgst", "-sha256", "-verify", str(pem), "-signature", str(sig), body=data)
+    return json.dumps(dict(keyId=key_id, payload=base64.b64encode(data).decode(),
+                           signature=base64.b64encode(signature).decode()), separators=(",", ":")).encode()
+
+
+def publish_protected(root, version, origin, *, clients, groups, **options):
+    if not clients or not groups:
+        raise ValueError("Protected publication requires target clients and exact groups")
+    objects, selected = plan(root, "release-sets", version)
+    path, expected = objects[selected]
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("Release changed during signing")
+    release = json.loads(raw)
+    validate_targets(release, clients, groups)
+    if Path(options["key"]).resolve().is_relative_to(Path(root).resolve()):
+        raise ValueError("Signing key must be outside release root")
+    signed = sign_set(release, **options)
+    if len(signed) > 8 * 1024 * 1024:
+        raise ValueError("Signed pointer exceeds the default client metadata limit")
+    with tempfile.TemporaryDirectory() as directory:
+        signed_path = Path(directory) / "grant.json"
+        signed_path.write_bytes(signed)
+        selected = f"release-sets/grants/{options['sequence']}.json"
+        objects[selected] = signed_path, hashlib.sha256(signed).hexdigest()
+        if origin is None:
+            return signed
+        # Keep legacy pointers separate. Both endpoints live beside the same relative group URLs.
+        upload_plan(objects, selected, "release-sets/protected.json", origin, options)
+        return signed
+
+
 def plan(root, group, version):
     """Validate every file before any PUT. A set never moves standalone group pointers."""
     objects = {}
@@ -124,6 +216,7 @@ def plan(root, group, version):
         release = json.loads(payload)
         if version.lower() == "current" or release["version"] != version or not release["groups"]:
             raise ValueError("Invalid release set")
+        validate_targets(release)
         names = set()
         for pinned in release["groups"]:
             name, rev = pinned["group"], pinned["version"]
@@ -148,11 +241,23 @@ def plan(root, group, version):
 
 def deploy(root, group, version, origin):
     objects, selected = plan(root, group, version)
-    current = group + "/current.json"
+    upload_plan(objects, selected, group + "/current.json", origin)
+
+
+def upload_plan(objects, selected, current, origin, protection=None):
     status, tag, previous = origin.request("GET", current)
     if status == 404:
         condition = {"If-None-Match": "*"}
     elif status == 200 and tag and not tag.startswith("W/"):
+        if protection is not None:
+            prior = origin.read_grant(current, tag)
+            sequence = protection["sequence"]
+            if prior["channel"] != protection["channel"] or prior["platform"] != protection["platform"]:
+                raise ValueError("Use a separate protected pointer per channel and platform")
+            if not set(prior["revoked"]).issubset(protection["revoked"]):
+                raise ValueError("Withdrawal list must include previously revoked versions")
+            if prior["sequence"] > sequence or prior["sequence"] == sequence and previous != objects[selected][1]:
+                raise ValueError("Sequence must advance, including on rollback")
         condition = {"If-Match": tag}
     else:
         raise RuntimeError("Expected missing pointer or strong ETag")
@@ -172,8 +277,26 @@ if __name__ == "__main__":
     for key in ("root", "group", "version", "origin"):
         parser.add_argument(key)
     parser.add_argument("--apply", action="store_true", help="Upload, verify and switch the pointer")
+    parser.add_argument("--sign-key", type=Path)
+    parser.add_argument("--openssl", default="openssl")
+    for field in ("key-id", "channel", "platform"):
+        parser.add_argument("--" + field)
+    for field in ("sequence", "expires", "rollout"):
+        parser.add_argument("--" + field, type=int)
+    for field in ("client", "require-group", "revoke"):
+        parser.add_argument("--" + field, action="append", default=[])
     args = parser.parse_args()
-    if args.apply:
+    protected = [args.sign_key, args.key_id, args.channel, args.platform, args.sequence, args.expires, args.rollout]
+    if any(v is not None for v in protected) or args.client or args.require_group or args.revoke:
+        if args.group != "release-sets" or any(v is None for v in protected):
+            parser.error("Specify all signing options for release-sets, including --rollout")
+        signed = publish_protected(args.root, args.version,
+            Origin(args.origin, os.getenv("GG_RELEASE_TOKEN")) if args.apply else None,
+            clients=args.client, groups=args.require_group, key=args.sign_key, key_id=args.key_id,
+            channel=args.channel, platform=args.platform, sequence=args.sequence, expires=args.expires,
+            revoked=args.revoke, rollout=args.rollout, openssl=args.openssl)
+        print("Selected protected" if args.apply else "Verified locally", args.version, hashlib.sha256(signed).hexdigest())
+    elif args.apply:
         deploy(args.root, args.group, args.version, Origin(args.origin, os.getenv("GG_RELEASE_TOKEN")))
         print("Selected", args.group, args.version)
     else:

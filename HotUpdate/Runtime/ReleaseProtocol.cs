@@ -124,6 +124,7 @@ namespace GGFramework.GGHotUpdate
     {
         public string version;
         public ContentFile[] files;
+        public string manifest;
 
         internal static BundleVersionManifest<Installation> Parse(string json)
         {

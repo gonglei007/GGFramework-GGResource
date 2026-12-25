@@ -63,16 +63,21 @@ namespace GGFramework.GGHotUpdate
             foreach (var group in groups.Where(g => g.Archive != null))
                 await Archive(group);
 
+            int failed = 0;
             var jobs = new List<Func<Task>>();
+            var ordered = new List<List<(Group group, ContentFile file)>>();
             var objects = new Dictionary<string, List<(Group group, ContentFile file)>>(StringComparer.OrdinalIgnoreCase);
             foreach (var g in groups.Where(g => !g.Result.UsedArchive))
                 foreach (var file in g.Missing)
                 {
                     if (!objects.TryGetValue(file.hash, out var owners))
+                    {
                         objects.Add(file.hash, owners = new List<(Group, ContentFile)>());
+                        ordered.Add(owners);
+                    }
                     owners.Add((g, file));
                 }
-            foreach (var owners in objects.Values)
+            foreach (var owners in ordered)
             {
                 var (g, file) = owners[0];
                 jobs.Add(async () =>
@@ -91,12 +96,16 @@ namespace GGFramework.GGHotUpdate
                     }
                     catch (IOException e) when (e.InnerException is TransferFailure)
                     {
+                        System.Threading.Interlocked.Exchange(ref failed, 1);
                         foreach (var owner in owners)
                             lock (owner.group) owner.group.Failure ??= e;
                     }
                 });
             }
-            await Workers(jobs);
+            // Drain requests already in flight, but stop dispatch after exhausting all sources.
+            await Workers(jobs, () => System.Threading.Volatile.Read(ref failed) != 0);
+            // Jobs are ordered by first owner. Groups before the failure have completed
+            // all their jobs and must still receive their prepared callbacks in order.
             foreach (var g in groups)
             {
                 token.ThrowIfCancellationRequested();

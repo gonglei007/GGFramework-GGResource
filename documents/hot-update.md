@@ -2,9 +2,15 @@
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 
+## preview.6 生产保护
+
+运行时与编辑器均已发布 `0.1.0-preview.6`，可按[安装示例](#upm-安装与版本兼容)同时升级。新接入可参考[受保护发布与启动自救](protected-release.md)，包括签名命令、发布分桶、紧急撤回、跨进程启动确认、监控事件和预发验收。普通入口保留双向回滚，生产模式需要显式传入 ReleaseProtection，并使用独立的持久化目录与 protected.json。
+
+本版同时修复断点空间重复预留、主备恢复后过期目录滞留、版本集兼容范围无交集和散文件来源耗尽后继续派发的问题。普通和受保护模式均生效。
+
 ## preview.5 可靠性与迁移
 
-运行时和编辑器包已同步至 `0.1.0-preview.5`，沿用 Transport `0.1.0-preview.6` 和 Versioning `0.1.0-preview.1`。在 Unity 里请按[安装示例](#upm-安装与版本兼容)同时升级两个包。切勿将开发归档与旧版编辑器混用。
+preview.5 的运行时和编辑器包均为 `0.1.0-preview.5`，沿用 Transport `0.1.0-preview.6` 和 Versioning `0.1.0-preview.1`。在 Unity 里请按[安装示例](#upm-安装与版本兼容)同时升级两个包。切勿将开发归档与旧版编辑器混用。
 
 ### 统一热更新架构图
 
@@ -181,9 +187,9 @@ var current = manager.Active;
 
 配套 [Transport 0.1.0-preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)。Demo 通过 UPM Git 标签直接引用运行时、编辑器包和 Transport 的发布版本。
 
-已发布的 Unity 6000.7 安装示例使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.5` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
+已发布的 Unity 6000.7 安装示例使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.6` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
 
-[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.5) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.5)
+[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.6) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.6)
 
 将下面的依赖合入项目 `Packages/manifest.json`，保留其余包。只使用 GGLua 时可单独安装。GGHotUpdate.Editor 需要 GGHotUpdate，后者需要显式提供 Transport 和 Versioning 的 Git 来源。可对照 [Demo 清单](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/manifest.json) 与 [依赖锁](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/packages-lock.json)。
 
@@ -192,9 +198,9 @@ var current = manager.Active;
   "dependencies": {
     "com.gonglei.ggframework.ggresource.versioning": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#fb82f48dd87934ad800cc98716f3bf1b920df46a",
     "com.gonglei.ggframework.ggnetwork.transport": "https://github.com/gonglei007/GGFramework-GGNetwork.git?path=/Transport#transport-v0.1.0-preview.6",
-    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.5",
+    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.6",
     "com.gonglei.ggframework.gglua": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/Lua#lua-v0.1.0-preview.1",
-    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.5"
+    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.6"
   }
 }
 ```

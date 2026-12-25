@@ -2,19 +2,23 @@
 import hashlib
 import json
 import shutil
+import subprocess
+import time
 import tempfile
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from publish import Origin, deploy
+from publish import Origin, deploy, publish_protected
+from check_edge import verify as check_edge
 
 
 class Handler(BaseHTTPRequestHandler):
     files = {}
     writes = []
     fail = None
+    ranges = False
 
     def log_message(self, *args):
         pass
@@ -24,7 +28,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = self.files[self.path]
-        self.send_response(200)
+        if self.ranges and self.headers.get("Range"):
+            start = int(self.headers["Range"].removeprefix("bytes=").removesuffix("-"))
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(body)-1}/{len(body)}")
+            body = body[start:]
+        else:
+            self.send_response(200)
         self.send_header("ETag", '"' + hashlib.sha256(body).hexdigest() + '"')
         self.end_headers()
         self.wfile.write(body)
@@ -48,7 +58,41 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def verify(root):
+def exercise_rollout(root, origin, edge):
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise RuntimeError("Add OpenSSL to PATH for the protected rollout drill")
+    with tempfile.TemporaryDirectory() as scratch:
+        key = Path(scratch) / "signing.pem"
+        subprocess.run([openssl, "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
+        Handler.ranges = True
+        last = None
+        try:
+            for seq, (version, percent, withdrawn) in enumerate([
+                    ("v1", 100, []), ("v2", 10, []), ("v2", 100, []),
+                    ("v2", 0, []), ("v1", 100, ["v2"])], start=1):
+                signed = publish_protected(root, version, origin, clients=["1.2.3"],
+                    groups=["table", "bundle", "asset"], key=key, key_id="ephemeral",
+                    channel="drill", platform="demo", sequence=seq, expires=int(time.time()) + 600,
+                    revoked=withdrawn, rollout=percent, openssl=openssl)
+                digest = hashlib.sha256(signed).hexdigest()
+                result = check_edge(edge, digest, require_range=True)
+                assert result["sequence"] == seq and result["version"] == version
+                assert {c["group"] for c in result["checks"]} == {"table", "bundle", "asset"}
+                if last:
+                    try:
+                        check_edge(edge, last)
+                    except ValueError as error:
+                        assert "Stale" in str(error)
+                    else:
+                        raise AssertionError("Stale envelope accepted")
+                last = digest
+                print(f"PASS: signed sequence {seq}, {version}, {percent}%, revoked {withdrawn}, Range 206")
+        finally:
+            Handler.ranges = False
+
+
+def verify(root, protected=False):
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -119,10 +163,15 @@ def verify(root):
                 deploy(root, "release-sets", "v1", origin)
                 assert Handler.writes[count:] == [marker] and Handler.files[marker] == first
                 print("PASS: cross-group upload failure, retry, single pointer and rollback")
+                if protected:
+                    exercise_rollout(root, origin, f"http://127.0.0.1:{server.server_port}/content/release-sets/protected.json")
+                    assert Handler.files[marker] == first
+            elif protected:
+                raise ValueError("The protected drill requires the Demo's release-sets fixtures")
         finally:
             server.shutdown()
             thread.join()
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]))
+    verify(Path(sys.argv[1]), "--protected" in sys.argv[2:])

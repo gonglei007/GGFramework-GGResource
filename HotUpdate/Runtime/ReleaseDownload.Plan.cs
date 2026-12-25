@@ -17,7 +17,7 @@ namespace GGFramework.GGHotUpdate
             internal ContentFile[] Files;
             internal readonly List<ContentFile> Missing = new List<ContentFile>();
             internal readonly Dictionary<string, string> Local = new Dictionary<string, string>();
-            internal string Archive, ArchiveHash;
+            internal string Archive, ArchiveHash, Manifest;
             internal long ArchiveSize, Size;
             internal UpdateResult Result;
             internal Exception Failure;
@@ -43,6 +43,7 @@ namespace GGFramework.GGHotUpdate
             if (!options.AllowLegacyMd5 && digest?.Length != 64) throw new InvalidDataException("Missing SHA-256");
             var text = await Text(Paths(group.Mirrors, info.plistName), info.plistName, digest);
             group.Files = ContentFile.Parse(text, options.AllowLegacyMd5);
+            group.Manifest = text;
             group.Size = group.Files.Sum(f => Math.Max(0, f.length));
             if (group.Size > options.MaxBytes) throw new InvalidDataException("Release exceeds size limit");
             foreach (var file in group.Files)
@@ -132,7 +133,7 @@ namespace GGFramework.GGHotUpdate
                     if (!seen.Add(file.hash)) continue;
                     missing++;
                     if (file.length < 0) unknown = true;
-                    else staging = checked(staging + file.length);
+                    else staging = checked(staging + (g.Archive == null ? Needed(file.hash, file.length) : file.length));
                     if (g.Archive == null) planned = checked(planned + Math.Max(0, Needed(file.hash, file.length)));
                 }
                 if (g.Archive != null)
@@ -140,7 +141,7 @@ namespace GGFramework.GGHotUpdate
                     unknown |= g.ArchiveSize < 0;
                     long archive = g.ArchiveSize < 0 ? g.Size : g.ArchiveSize;
                     planned = checked(planned + Needed(g.ArchiveHash, archive));
-                    staging = checked(staging + archive);
+                    staging = checked(staging + (g.ArchiveSize > 0 ? Needed(g.ArchiveHash, archive) : archive));
                     // ZIP extraction creates a file per path, including aliases, before publishing blobs.
                     extraction = Math.Max(extraction, g.Missing.Sum(f => Math.Max(0, f.length)));
                 }
@@ -186,7 +187,7 @@ namespace GGFramework.GGHotUpdate
                 if (actual > options.MaxSetBytes) throw new InvalidDataException("Release set too large");
                 if (g.Result.ArchiveFailed) options.Progress?.Invoke("fallback", i, groups.Length);
                 options.ValidateContent?.Invoke(g.Info.version, g.Target);
-                result[i] = new Installation { version = g.Info.version, files = g.Files };
+                result[i] = new Installation { version = g.Info.version, files = g.Files, manifest = single == null ? g.Manifest : null };
                 ready?.Invoke(g.Info.group, g.Result);
                 token.ThrowIfCancellationRequested();
             }
@@ -206,7 +207,7 @@ namespace GGFramework.GGHotUpdate
 
         // Stop the entire session on fatal failures. Wait for open streams to close before
         // cleaning files, and surface the original failure rather than a sibling cancellation.
-        private async Task Workers(List<Func<Task>> jobs)
+        private async Task Workers(List<Func<Task>> jobs, Func<bool> stopDispatch = null)
         {
             var running = new List<Task>();
             int index = 0;
@@ -215,11 +216,14 @@ namespace GGFramework.GGHotUpdate
                 while (index < jobs.Count || running.Count != 0)
                 {
                     token.ThrowIfCancellationRequested();
+                    if (stopDispatch?.Invoke() == true) index = jobs.Count;
+                    if (index == jobs.Count && running.Count == 0) break;
                     while (index < jobs.Count && running.Count < Volatile.Read(ref concurrency))
                     {
-                        if (running.Any(t => t.IsFaulted || t.IsCanceled)) break;
+                        if (running.Any(t => t.IsFaulted || t.IsCanceled) || stopDispatch?.Invoke() == true) break;
                         running.Add(jobs[index++]());
                     }
+                    if (running.Count == 0) break;
                     var completed = await Task.WhenAny(running);
                     running.Remove(completed);
                     await completed;

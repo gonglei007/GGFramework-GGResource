@@ -1,9 +1,9 @@
 {
   "name": "com.gonglei.ggframework.gghotupdate.editor",
-  "version": "0.1.0-preview.5",
+  "version": "0.1.0-preview.6",
   "displayName": "GGHotUpdate.Editor",
   "unity": "6000.7",
   "dependencies": {
-    "com.gonglei.ggframework.gghotupdate": "0.1.0-preview.5"
+    "com.gonglei.ggframework.gghotupdate": "0.1.0-preview.6"
   }
 }

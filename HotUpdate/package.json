@@ -1,6 +1,6 @@
 {
   "name": "com.gonglei.ggframework.gghotupdate",
-  "version": "0.1.0-preview.5",
+  "version": "0.1.0-preview.6",
   "displayName": "GGHotUpdate",
   "unity": "6000.7",
   "dependencies": {

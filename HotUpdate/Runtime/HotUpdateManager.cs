@@ -21,6 +21,34 @@ namespace GGFramework.GGHotUpdate
         private readonly ReleaseSetStore store;
         private readonly Func<ReleaseView, CancellationToken, Task<T>> prepare;
         private readonly FileStream lease;
+        private readonly ReleaseSafety safety;
+        private readonly Action<ReleaseEvent> observer;
+        public Exception LastObserverError { get; private set; }
+
+        private void Report(string stage, string version, string reason = null)
+        {
+            Emit(new ReleaseEvent(stage, version, reason));
+        }
+
+        private void Emit(ReleaseEvent data)
+        {
+            try { observer?.Invoke(data); }
+            catch (Exception error) { LastObserverError = error; }
+        }
+
+        public void ConfirmHealthy() => FinishStartup(true);
+        public void AbandonStartup() => FinishStartup(false);
+
+        private void FinishStartup(bool healthy)
+        {
+            Enter();
+            try
+            {
+                if (safety == null || Active == null) throw new InvalidOperationException("Expected a protected runtime");
+                safety.Finish(Active.Files.Version, healthy);
+            }
+            finally { busy = false; }
+        }
         private readonly Func<ReleaseInfo, bool> authorize;
         private Func<ReleaseInfo, bool> updatePolicy;
         private ReleaseSelection selection;
@@ -39,11 +67,24 @@ namespace GGFramework.GGHotUpdate
 
         public HotUpdateManager(string root, string clientVersion, string[] groups,
             Func<ReleaseView, CancellationToken, Task<T>> prepare, Func<ReleaseInfo, bool> authorize)
+            : this(root, clientVersion, groups, prepare, authorize, null) { }
+
+        public HotUpdateManager(string root, string clientVersion, string[] groups,
+            Func<ReleaseView, CancellationToken, Task<T>> prepare, Func<ReleaseInfo, bool> authorize,
+            ReleaseProtection protection, Action<ReleaseEvent> observer = null)
         {
             this.authorize = authorize;
             this.prepare = prepare ?? throw new ArgumentNullException(nameof(prepare));
             store = new ReleaseSetStore(root, clientVersion, groups);
             lease = store.Acquire();
+            this.observer = observer;
+            try
+            {
+                if (protection != null) safety = new ReleaseSafety(store.Root, protection, Report);
+                else if (File.Exists(ReleaseSafety.PathFor(store.Root)))
+                    throw new InvalidOperationException("Cannot open a protected release root without its policy");
+            }
+            catch { lease.Dispose(); throw; }
         }
 
         private void Enter()
@@ -132,6 +173,7 @@ namespace GGFramework.GGHotUpdate
                 if (Active == null) selection = ReadSelection(out _);
                 if (selection.previous == null) return false;
                 await Activate(selection.previous, selection.active, Commit.Required, token);
+                Report("rollback", Active.Files.Version);
                 return true;
             }
             finally { busy = false; }
@@ -141,6 +183,7 @@ namespace GGFramework.GGHotUpdate
             CancellationToken token = default, Action<string, UpdateResult> groupReady = null)
         {
             Enter();
+            string attempted = null;
             try
             {
                 var o = options ?? new UpdateOptions();
@@ -148,30 +191,73 @@ namespace GGFramework.GGHotUpdate
                 if (o.AllowLegacyMd5) throw new ArgumentException("Release sets require SHA-256");
                 // Keep a supplied policy for later offline rollbacks on this instance.
                 if (o.Authorize != null) updatePolicy = o.Authorize;
-                await RestoreCore(token);
+                if (safety == null) await RestoreCore(token);
                 o.Progress?.Invoke("check", 0, 1);
                 UpdateClient.CheckOrigin(endpoint);
                 using var session = new ReleaseDownload(store.Root, endpoint, o, token);
-                var json = await session.Descriptor();
-                var release = JsonUtility.FromJson<ReleaseSet>(json) ?? throw new InvalidDataException("Missing release");
+                string json;
+                ReleaseSet release;
+                bool eligible = true;
+                try
+                {
+                    json = await session.Descriptor();
+                }
+                catch (IOException) when (safety != null)
+                {
+                    await RestoreCore(token);
+                    throw;
+                }
+                if (safety == null)
+                    release = JsonUtility.FromJson<ReleaseSet>(json) ?? throw new InvalidDataException("Missing release");
+                else
+                {
+                    try { release = safety.Accept(json, out eligible); }
+                    catch (Exception e) when (ReleaseSetStore.IsStorageError(e))
+                    {
+                        // A learned withdrawal could not be made durable. Do not run the old VM.
+                        var stale = Active;
+                        Active = null;
+                        Close(stale?.Runtime);
+                        PersistenceError = e;
+                        throw;
+                    }
+                    // Apply withdrawals before touching any cached VM, even out of cohort.
+                    if (Active != null && safety.Blocked(Active.Files.Version))
+                    {
+                        var revoked = Active;
+                        Active = null;
+                        Close(revoked.Runtime);
+                    }
+                    await RestoreCore(token);
+                    if (!eligible)
+                    {
+                        Report("held", release.version, "rollout");
+                        return UpdateStatus.Declined;
+                    }
+                    safety.Check(release.version);
+                }
+                attempted = release.version;
+                Report("checked", release.version);
                 if (!store.Accepts(release)) return UpdateStatus.Incompatible;
                 if (!Authorized(release)) throw new InvalidDataException("Untrusted group");
 
                 var previous = Active == null ? null : selection.active;
                 if (Active != null)
                 {
+                    if (safety != null && !safety.Healthy(Active.Files.Version)) previous = selection.previous;
                     ReleaseCatalog local = null;
-                    try { local = await Task.Run(() => store.Verify(selection.active, token), token); }
+                    try { local = await Task.Run(() => Verify(selection.active, token), token); }
                     catch (Exception e) when (e is InvalidDataException || e is IOException)
                     {
                         // A repair must not evict the last healthy rollback target.
                         previous = selection.previous;
                     }
-                    if (local != null && Active.Files.Version == release.version)
+                    bool sameVersion = local != null && Active.Files.Version == release.version;
+                    if (sameVersion && !release.groups.All(g => local.release.groups.Any(old => old.group == g.group &&
+                        old.version == g.version && old.manifestSha256 == g.manifestSha256)))
+                        throw new InvalidDataException("A published release ID cannot be reused");
+                    if (sameVersion && (safety == null || local.proof == json))
                     {
-                        if (!release.groups.All(g => local.release.groups.Any(old => old.group == g.group &&
-                            old.version == g.version && old.manifestSha256 == g.manifestSha256)))
-                            throw new InvalidDataException("A published release ID cannot be reused");
                         // A verified offline fallback is not necessarily the durable choice.
                         // Reuse its VM, but require a real commit before acknowledging the server.
                         if (IsMemoryOnly)
@@ -183,10 +269,12 @@ namespace GGFramework.GGHotUpdate
                                 throw;
                             }
                         }
+                        Report("current", release.version);
                         return UpdateStatus.Current;
                     }
                 }
 
+                if (safety != null && Active?.Files.Version == release.version) previous = selection.previous;
                 var next = new ReleasePointer { id = Guid.NewGuid().ToString("N") };
                 string dir = store.PathFor(next);
                 store.Begin(next);
@@ -196,37 +284,71 @@ namespace GGFramework.GGHotUpdate
                         g => Active?.Files.DirectoryFor(g) ?? (o.SeedDirectory == null ? null : Path.Combine(o.SeedDirectory, g)),
                         g => Active?.Files.GroupVersion(g), null, groupReady);
                     if (contents == null) return UpdateStatus.Declined;
-                    await Task.Run(() => store.Save(next, new ReleaseCatalog { release = release, contents = contents }), token);
+                    if (safety == null) foreach (var item in contents) item.manifest = null;
+                    await Task.Run(() => store.Save(next, new ReleaseCatalog { release = release, contents = contents, proof = safety == null ? null : json }), token);
                     o.Progress?.Invoke("activate", contents.Length, contents.Length);
                     await Activate(next, previous, Commit.Required, token);
+                    Report("installed", release.version);
                     return UpdateStatus.Installed;
                 }
                 finally
                 {
+                    Emit(new ReleaseEvent("transfer", release.version, null, session.PayloadBytes,
+                        session.Retries, session.ElapsedMilliseconds));
                     if (selection.active != next && Directory.Exists(dir))
                         try { await Task.Run(() => Directory.Delete(dir, true)); } catch (Exception error) { LastCleanupError = error; }
                     await session.Trim();
                     if (session.CleanupError != null) LastCleanupError = session.CleanupError;
                 }
             }
+            catch (Exception error)
+            {
+                Report("failed", attempted, error.GetType().Name);
+                throw;
+            }
             finally { busy = false; }
+        }
+
+        private ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token)
+        {
+            var catalog = store.Verify(pointer, token);
+            if (safety != null)
+            {
+                safety.VerifySaved(catalog);
+                for (int i = 0; i < catalog.contents.Length; i++)
+                {
+                    string dir = Path.Combine(store.PathFor(pointer), catalog.release.groups[i].group);
+                    var files = catalog.contents[i].files;
+                    if (Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Count() != files.Length)
+                        throw new InvalidDataException("Unlisted files in protected installation");
+                }
+            }
+            else if (!string.IsNullOrEmpty(catalog.proof)) throw new InvalidDataException("Missing release protection");
+            return catalog;
         }
 
         private async Task Activate(ReleasePointer next, ReleasePointer previous, Commit commit, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            var catalog = await Task.Run(() => store.Verify(next, token), token);
+            var catalog = await Task.Run(() => Verify(next, token), token);
             if (!Authorized(catalog.release)) throw new UnauthorizedAccessException("Untrusted saved group");
             var view = new ReleaseView(store.PathFor(next), catalog.release);
-            var runtime = await prepare(view, token) ?? throw new InvalidDataException("Missing release runtime");
-            var old = Active;
-            if (ReferenceEquals(runtime, old?.Runtime)) throw new InvalidOperationException("Expected an isolated runtime");
-            var candidate = new ActiveRelease<T>(view, runtime);
+            var undo = safety?.Begin(view.Version);
+            T runtime = null;
             try
             {
+                runtime = await prepare(view, token) ?? throw new InvalidDataException("Missing release runtime");
+                if (ReferenceEquals(runtime, Active?.Runtime)) throw new InvalidOperationException("Expected an isolated runtime");
+                var candidate = new ActiveRelease<T>(view, runtime);
                 await CommitAsync(candidate, new ReleaseSelection { active = next, previous = previous }, commit, token);
             }
-            catch { Close(runtime); throw; }
+            catch
+            {
+                if (!ReferenceEquals(runtime, Active?.Runtime)) Close(runtime);
+                undo?.Invoke();
+                throw;
+            }
+            Report("activated", view.Version, IsMemoryOnly ? "memory-only" : null);
         }
 
         private async Task CommitAsync(ActiveRelease<T> candidate, ReleaseSelection pointers,
@@ -249,7 +371,7 @@ namespace GGFramework.GGHotUpdate
                         memoryOnly = true;
                     }
                 }
-                var verified = await Task.Run(() => store.Verify(pointers.active, token), token);
+                var verified = await Task.Run(() => Verify(pointers.active, token), token);
                 if (!Authorized(verified.release)) throw new UnauthorizedAccessException("Release authorization revoked");
                 token.ThrowIfCancellationRequested();
                 if (temp != null)
@@ -276,7 +398,8 @@ namespace GGFramework.GGHotUpdate
                 try { PersistenceError = await Task.Run(() => store.Mirror(selection)); }
                 catch (Exception e) { PersistenceError = e; }
             }
-            if (commit == Commit.Required && PersistenceError == null)
+            // A previous commit may have stopped between the primary rename and pruning.
+            if (!IsMemoryOnly && PersistenceError == null)
             {
                 try { await Task.Run(() => store.Prune(selection)); }
                 catch (Exception e) { LastCleanupError = e; }

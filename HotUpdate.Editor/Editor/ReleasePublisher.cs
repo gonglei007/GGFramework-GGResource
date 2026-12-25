@@ -156,6 +156,7 @@ namespace GGFramework.GGHotUpdate.Editor
             }).ToArray();
             var release = new ReleaseSet { version = version, groups = entries };
             release.Validate();
+            ValidateCompatibility(release);
             string descriptor = JsonUtility.ToJson(release, true);
             string temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
             try
@@ -168,6 +169,33 @@ namespace GGFramework.GGHotUpdate.Editor
             return path;
         }
 
+        // Intersect alternatives component by component. Pairwise checks alone do not
+        // guarantee that a single client can install every group.
+        public static void ValidateCompatibility(ReleaseSet release, params string[] clients)
+        {
+            var possible = new HashSet<string> { "*.*.*" };
+            foreach (var group in release.groups)
+            {
+                var next = new HashSet<string>();
+                foreach (string pattern in group.enableClientVersions ?? Array.Empty<string>())
+                {
+                    if (pattern == null || !System.Text.RegularExpressions.Regex.IsMatch(pattern,
+                        @"^([0-9]+|\*)(\.([0-9]+|\*)){2}\z"))
+                        throw new InvalidDataException("Invalid client version pattern");
+                    string[] right = pattern.Split('.');
+                    foreach (string candidate in possible)
+                    {
+                        string[] left = candidate.Split('.');
+                        if (left.Where((v, i) => v != "*" && right[i] != "*" && v != right[i]).Any()) continue;
+                        next.Add(string.Join(".", left.Select((v, i) => v == "*" ? right[i] : v)));
+                    }
+                }
+                possible = next;
+                if (possible.Count == 0 || clients.Any(c => !group.Accepts(c)))
+                    throw new InvalidDataException("No compatible target for " + group.group);
+            }
+        }
+
         public static void RollbackSet(string output, string version)
         {
             string root = Path.Combine(output, "release-sets");
@@ -175,6 +203,7 @@ namespace GGFramework.GGHotUpdate.Editor
             string json = File.ReadAllText(Path.Combine(root, Segment(version) + ".json"));
             var release = JsonUtility.FromJson<ReleaseSet>(json);
             release.Validate();
+            ValidateCompatibility(release);
             if (release.version != version) throw new InvalidDataException("Wrong release set");
             foreach (var info in release.groups)
             {
