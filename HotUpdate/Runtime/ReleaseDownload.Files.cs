@@ -81,7 +81,10 @@ namespace GGFramework.GGHotUpdate
                     {
                         if (file.hash.Length == 64 && ValidFile(Blob(file), file)) return;
                         var part = Part(file.hash);
-                        await Fetch(Paths(g.Mirrors, file.path), file.path, part, file.hash, file.length,
+                        // One transfer per digest. Other owners can still supply the same
+                        // object if the first path is missing from a replica.
+                        var sources = owners.SelectMany(o => Paths(o.group.Mirrors, o.file.path)).Distinct().ToArray();
+                        await Fetch(sources, file.path, part, file.hash, file.length,
                             options.MaxBytes, true);
                         Publish(part, file);
                         lock (g) g.Result.Downloaded++;

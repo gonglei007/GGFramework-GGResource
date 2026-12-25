@@ -29,7 +29,11 @@ namespace GGFramework.GGHotUpdate
     {
         public bool AllowLegacyMd5;
         public string SeedDirectory;
+        // TimeoutSeconds bounds metadata attempts and payload inactivity, not a healthy stream.
         public int TimeoutSeconds = 30, Retries = 2;
+        public int SessionTimeoutSeconds = 1800;
+        public long PartialCacheBytes = 4L * 1024 * 1024 * 1024;
+        public bool AdaptiveConcurrency = true;
         public long MaxBytes = 4L * 1024 * 1024 * 1024;
         public long MaxSetBytes = 8L * 1024 * 1024 * 1024;
         public long CacheBytes = 512L * 1024 * 1024, ReserveBytes = 16L * 1024 * 1024;
@@ -114,6 +118,8 @@ namespace GGFramework.GGHotUpdate
         {
             if (options.MaxBytes <= 0 || options.MaxSetBytes <= 0 || options.CacheBytes < 0 ||
                 options.ReserveBytes < 0 || options.MetadataBytes <= 0 || options.RetryBudget < 0 ||
+                options.PartialCacheBytes < 0 || options.SessionTimeoutSeconds <= 0 ||
+                options.SessionTimeoutSeconds > int.MaxValue / 1000 || options.TimeoutSeconds > int.MaxValue / 1000 ||
                 options.Concurrency < 1 || options.Concurrency > 32 || options.TimeoutSeconds <= 0 || options.Retries < 0 || options.Retries > 10)
                 throw new ArgumentOutOfRangeException(nameof(options));
         }

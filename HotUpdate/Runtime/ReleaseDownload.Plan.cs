@@ -96,7 +96,12 @@ namespace GGFramework.GGHotUpdate
         }
 
         // All callbacks except the byte-counter run on the caller's Unity synchronization context.
-        internal async Task<Installation[]> Prepare(ReleaseInfo[] release, string directory,
+        internal Task<Installation[]> Prepare(ReleaseInfo[] release, string directory,
+            Func<string, string> source, Func<string, string> previous, UpdateResult single,
+            Action<string, UpdateResult> ready) =>
+            WithinDeadline(() => PrepareCore(release, directory, source, previous, single, ready));
+
+        private async Task<Installation[]> PrepareCore(ReleaseInfo[] release, string directory,
             Func<string, string> source, Func<string, string> previous, UpdateResult single,
             Action<string, UpdateResult> ready)
         {
@@ -117,7 +122,7 @@ namespace GGFramework.GGHotUpdate
             }
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            long installed = groups.Sum(g => g.Size), staging = 0;
+            long installed = groups.Sum(g => g.Size), staging = 0, extraction = 0;
             if (installed > options.MaxSetBytes) throw new InvalidDataException("Release set exceeds size limit");
             int missing = 0;
             foreach (var g in groups)
@@ -136,9 +141,11 @@ namespace GGFramework.GGHotUpdate
                     long archive = g.ArchiveSize < 0 ? g.Size : g.ArchiveSize;
                     planned = checked(planned + Needed(g.ArchiveHash, archive));
                     staging = checked(staging + archive);
+                    // ZIP extraction creates a file per path, including aliases, before publishing blobs.
+                    extraction = Math.Max(extraction, g.Missing.Sum(f => Math.Max(0, f.length)));
                 }
             }
-            long required = checked(installed + staging + options.ReserveBytes);
+            long required = checked(Math.Max(installed, extraction) + staging + options.ReserveBytes);
             long free = options.AvailableBytes != null ? options.AvailableBytes(cache) : FreeBytes(cache);
             if (free < required) throw new IOException("Insufficient disk space for release");
             token.ThrowIfCancellationRequested();
@@ -197,21 +204,34 @@ namespace GGFramework.GGHotUpdate
 #endif
         }
 
-        // A fixed number of workers bounds open sockets, digest jobs and outstanding file copies.
+        // Stop the entire session on fatal failures. Wait for open streams to close before
+        // cleaning files, and surface the original failure rather than a sibling cancellation.
         private async Task Workers(List<Func<Task>> jobs)
         {
-            int cursor = -1;
-            async Task Work()
+            var running = new List<Task>();
+            int index = 0;
+            try
             {
-                for (;;)
+                while (index < jobs.Count || running.Count != 0)
                 {
                     token.ThrowIfCancellationRequested();
-                    int index = Interlocked.Increment(ref cursor);
-                    if (index >= jobs.Count) return;
-                    await jobs[index]();
+                    while (index < jobs.Count && running.Count < Volatile.Read(ref concurrency))
+                    {
+                        if (running.Any(t => t.IsFaulted || t.IsCanceled)) break;
+                        running.Add(jobs[index++]());
+                    }
+                    var completed = await Task.WhenAny(running);
+                    running.Remove(completed);
+                    await completed;
                 }
             }
-            await Task.WhenAll(Enumerable.Range(0, Math.Min(options.Concurrency, jobs.Count)).Select(_ => Work()));
+            catch
+            {
+                session.Cancel();
+                try { await Task.WhenAll(running); }
+                catch { /* Preserve the triggering failure. */ }
+                throw;
+            }
         }
     }
 }

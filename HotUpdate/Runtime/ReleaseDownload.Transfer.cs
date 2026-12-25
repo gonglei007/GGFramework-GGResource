@@ -23,7 +23,9 @@ namespace GGFramework.GGHotUpdate
     internal sealed partial class ReleaseDownload : IDisposable
     {
         private readonly UpdateOptions options;
-        private readonly CancellationToken token;
+        private readonly CancellationToken token, caller;
+        private readonly CancellationTokenSource deadline, session;
+        private int concurrency, successes;
         private readonly string cache;
         private readonly Uri endpoint;
         private readonly RangeTransport transport = new RangeTransport();
@@ -37,13 +39,36 @@ namespace GGFramework.GGHotUpdate
         internal ReleaseDownload(string root, Uri endpoint, UpdateOptions options, CancellationToken token)
         {
             this.options = options;
-            this.token = token;
             this.endpoint = endpoint;
             cache = Path.Combine(root, ".downloads");
             Directory.CreateDirectory(cache);
+            caller = token;
+            concurrency = options.Concurrency;
+            deadline = new CancellationTokenSource(TimeSpan.FromSeconds(options.SessionTimeoutSeconds));
+            session = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token);
+            this.token = session.Token;
         }
 
-        public void Dispose() => transport.Dispose();
+        public void Dispose()
+        {
+            transport.Dispose();
+            session.Dispose();
+            deadline.Dispose();
+        }
+
+        private async Task<T> WithinDeadline<T>(Func<Task<T>> operation)
+        {
+            try
+            {
+                var result = await operation();
+                token.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch (OperationCanceledException e) when (!caller.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                throw new IOException("Download session timed out", new TimeoutException("Session deadline exceeded", e));
+            }
+        }
 
         internal async Task Trim()
         {
@@ -53,11 +78,17 @@ namespace GGFramework.GGHotUpdate
                 {
                     var files = new DirectoryInfo(cache).GetFiles().OrderByDescending(f => f.LastWriteTimeUtc);
                     long available = options.CacheBytes;
+                    long partial = available == 0 ? 0 : options.PartialCacheBytes;
                     foreach (var file in files)
                     {
                         if (file.Extension != ".blob" && file.Extension != ".part" &&
                             file.Extension != ".tmp") continue;
-                        if (file.Extension == ".tmp" || file.Length > available) file.Delete();
+                        if (file.Extension == ".part")
+                        {
+                            if (file.Length > partial) file.Delete();
+                            else partial -= file.Length;
+                        }
+                        else if (file.Extension == ".tmp" || file.Length > available) file.Delete();
                         else available -= file.Length;
                     }
                 });
@@ -68,7 +99,7 @@ namespace GGFramework.GGHotUpdate
         internal async Task<string> Descriptor(byte[] post = null)
         {
             await Trim();
-            return await Task.Run(() => Text(new[] { endpoint }, "descriptor", null, post), token);
+            return await WithinDeadline(() => Task.Run(() => Text(new[] { endpoint }, "descriptor", null, post), token));
         }
 
         private async Task<string> Text(Uri[] uris, string name, string digest, byte[] post = null)
@@ -121,12 +152,39 @@ namespace GGFramework.GGHotUpdate
                     Interlocked.Increment(ref active);
                     try
                     {
-                        await transport.ReceiveAsync(urls[index], part, offset, length, limit, options.TimeoutSeconds,
-                            token, payload ? (Action<int>)Record : null, post);
+                        if (!payload)
+                            await transport.ReceiveAsync(urls[index], part, offset, length, limit,
+                                options.TimeoutSeconds, token, null, post);
+                        else
+                        {
+                            using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
+                            var timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
+                            idle.CancelAfter(timeout);
+                            try
+                            {
+                                await transport.ReceiveAsync(urls[index], part, offset, length, limit,
+                                    options.SessionTimeoutSeconds, idle.Token, count =>
+                                    {
+                                        idle.CancelAfter(timeout);
+                                        Record(count);
+                                    });
+                            }
+                            catch (OperationCanceledException e) when (!token.IsCancellationRequested && idle.IsCancellationRequested)
+                            {
+                                throw new TransferFailure("Payload idle timeout", cause: e);
+                            }
+                        }
                     }
                     finally { Interlocked.Decrement(ref active); }
                     if (!string.IsNullOrEmpty(hash) && !Matches(part, hash, token))
                         throw new TransferFailure("Digest mismatch", 200, true);
+                    if (payload && options.AdaptiveConcurrency)
+                        lock (jitter)
+                            if (concurrency < options.Concurrency && ++successes >= 4)
+                            {
+                                successes = 0;
+                                concurrency++;
+                            }
                     return;
                 }
                 catch (TransferFailure error)
@@ -137,6 +195,12 @@ namespace GGFramework.GGHotUpdate
                     if (status == 401 || status == 403)
                         throw new UnauthorizedAccessException("Authorization rejected for " + label, error);
                     bool transient = status == 0 || status == 408 || status == 429 || status >= 500;
+                    if (transient && payload && options.AdaptiveConcurrency)
+                        lock (jitter)
+                        {
+                            successes = 0;
+                            concurrency = Math.Max(1, concurrency / 2);
+                        }
                     bool nextMirror = urls.Length > 1 && index + 1 < urls.Length;
                     bool retryable = transient || error.DiscardPartial;
                     if ((!nextMirror && (!retryable || extra >= options.Retries)) || !TakeRetry())

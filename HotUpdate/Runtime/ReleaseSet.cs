@@ -105,9 +105,45 @@ namespace GGFramework.GGHotUpdate
 
         internal string Root => root;
 
+        // The writer lease is held for the entire operation. Record ownership BEFORE
+        // downloading or expanding the first object. A partial marker is never trusted.
+        internal void Begin(ReleasePointer pointer)
+        {
+            string dir = PathFor(pointer);
+            if (Directory.Exists(dir)) throw new IOException("Candidate directory already exists");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, ".gg-owned"), pointer.id);
+            File.WriteAllText(Path.Combine(dir, ".gg-pending"), pointer.id);
+        }
+
+        // A process can stop on either side of the primary rename. Protect both
+        // durable records and the in-memory fallback. On read errors, defer cleanup.
+        internal void RecoverPending(ReleaseSelection current, CancellationToken token)
+        {
+            var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var record in new[] { current, Read(false), Read(true) })
+            {
+                if (record?.active != null) keep.Add(record.active.id);
+                if (record?.previous != null) keep.Add(record.previous.id);
+            }
+            foreach (string dir in Directory.EnumerateDirectories(root))
+            {
+                token.ThrowIfCancellationRequested();
+                string id = Path.GetFileName(dir);
+                if (!Guid.TryParseExact(id, "N", out _) || keep.Contains(id) ||
+                    (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) continue;
+                string pending = Path.Combine(dir, ".gg-pending");
+                string owner = Path.Combine(dir, ".gg-owned");
+                if (File.Exists(pending) && File.Exists(owner) &&
+                    File.ReadAllText(pending) == id && File.ReadAllText(owner) == id)
+                    Directory.Delete(dir, true);
+            }
+        }
+
         // Only delete directories marked by this version of the installer, never preview.2/3 or user folders.
         internal void Prune(ReleaseSelection keep)
         {
+            File.Delete(Path.Combine(PathFor(keep.active), ".gg-pending"));
             foreach (string path in Directory.EnumerateDirectories(root))
             {
                 string id = Path.GetFileName(path);
@@ -180,7 +216,6 @@ namespace GGFramework.GGHotUpdate
         internal void Save(ReleasePointer pointer, ReleaseCatalog catalog)
         {
             string path = Path.Combine(PathFor(pointer), ".catalog");
-            File.WriteAllText(Path.Combine(PathFor(pointer), ".gg-owned"), pointer.id);
             Write(path, catalog);
             pointer.digest = ContentFile.Digest(path);
         }

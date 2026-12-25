@@ -101,6 +101,20 @@ class Origin:
             raise RuntimeError("Read-back mismatch: " + key)
 
 
+def normalized_group(info):
+    # Older immutable descriptors omit the fields added in preview.4. Unity
+    # materializes missing strings as "" and missing Int64 fields as zero.
+    result = dict(info)
+    for name in ("archiveBytes", "deltaBytes"):
+        if name in result and type(result[name]) is not int:
+            raise ValueError("Invalid archive length")
+        result.setdefault(name, 0)
+    for name in ("deltaFrom", "deltaSha256"):
+        if result.get(name) is None:
+            result[name] = ""
+    return result
+
+
 def plan(root, group, version):
     """Validate every file before any PUT. A set never moves standalone group pointers."""
     objects = {}
@@ -120,7 +134,7 @@ def plan(root, group, version):
             expected = json.loads(files[key][0].read_bytes())["data"]
             expected["dataUrlList"] = [url if urlsplit(url).scheme or url.startswith("/") else f"../{name}/{url}"
                                        for url in expected["dataUrlList"]]
-            if expected != pinned:
+            if normalized_group(expected) != normalized_group(pinned):
                 raise ValueError("Release set differs from group: " + name)
             objects.update(files)
         key = f"{group}/{version}.json"

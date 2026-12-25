@@ -2,9 +2,31 @@
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 
-## preview.4 下载与恢复
+## preview.5 可靠性与迁移
 
-GGHotUpdate 和 GGHotUpdate.Editor 使用 `0.1.0-preview.4`，配套 GGNetwork Transport `0.1.0-preview.6`。单组 `UpdateClient` 和版本集 `HotUpdateManager<T>` 共用同一个下载器。Windows 和 Android 使用流式 HTTP 传输，支持 HTTPS 及测试用的回环 HTTP。旧版 FileDownloadClient 仍独立可用。
+运行时和编辑器包已同步至 `0.1.0-preview.5`，沿用 Transport `0.1.0-preview.6` 和 Versioning `0.1.0-preview.1`。在 Unity 里请按[安装示例](#upm-安装与版本兼容)同时升级两个包。切勿将开发归档与旧版编辑器混用。
+
+### 离线回退与在线确认
+
+假设选择记录为 v2 / v1。临时 I/O 故障或宿主拒绝 v2 时，允许本次离线运行 v1，并保留原选择记录。此时 `IsMemoryOnly` 为真。
+
+- 仅离线恢复时，下次启动仍优先复验 v2。
+- 服务器已切到 v1 且版本集 ID、分组版本和摘要均匹配时，`UpdateAsync` 复用已加载的 v1，重新验证文件和授权，原子替换主记录后才返回 `Current`。成功后连续离线重启均选择 v1。
+- 写主记录失败会抛出异常，保留运行时和内存回退状态，在 `PersistenceError` 记录错误。存储恢复后可重试。主记录已提交时，备份写入失败只记入 `PersistenceError`。
+
+### 进程中断与目录回收
+
+在写入任何载荷前，版本集管理器先在候选目录写入 `.gg-owned`、`.gg-pending`。冷启动取得写租约后、下载空间预检前，读取主记录、备份及内存中的当前和上一套指针。仅清理两枚标记都与目录 ID 一致、未被上述指针引用且不是重解析点的候选目录。记录损坏或无法读取时推迟清理，检查 `LastCleanupError`。成功提交并刷新备份后，清除当前目录的待提交标记，再回收已过期的受管版本。旧版无标记残留需由宿主核实归属，禁止直接清空整个版本库。
+
+### 混合发布
+
+旧分组可与新分组组合。上传前比对描述符时，`archiveBytes` 和 `deltaBytes` 缺失按 0 处理，`deltaFrom` 和 `deltaSha256` 缺失或为 null 按空串处理。非零长度、基线、摘要、镜像、客户端兼容列表及未知字段仍逐项比较，拒绝改写已发布的内容。
+
+在仓库根目录运行 `python -B -m unittest discover -s Tools/HotUpdate -v`。需要 Python 3.10+ 和 .NET SDK 8+。测试以独立进程退出模拟复制、准备主记录、原子替换及镜像完成四个边界，使用真实版本库存储实现和简化 JSON 适配器。Unity、ToLua 和 AssetBundle 另由 Demo 回归验证。
+
+## 下载与恢复
+
+单组 `UpdateClient` 和版本集 `HotUpdateManager<T>` 共用同一个下载器。Windows 和 Android 使用流式 HTTP 传输，支持 HTTPS 及测试用的回环 HTTP。旧版 FileDownloadClient 仍独立可用。
 
 ### 一次更新的顺序
 
@@ -19,15 +41,22 @@ GGHotUpdate 和 GGHotUpdate.Editor 使用 `0.1.0-preview.4`，配套 GGNetwork T
 | 选项 | 默认值 | 行为 |
 | --- | --- | --- |
 | `Concurrency` | 4 | 1 至 32 个工作任务，跨组共享。实际连接数也受平台和源站限制 |
-| `TimeoutSeconds` | 30 秒 | 单次请求时限，包含响应体读取 |
+| `TimeoutSeconds` | 30 秒 | 元数据请求总时限。载荷请求从发起时开始计时，每收到一块数据刷新无进展时限 |
+| `SessionTimeoutSeconds` | 1800 秒 | 从创建下载器到候选准备结束共享的期限，覆盖描述符、清单、用户确认、重试与复制。超时按 `IOException` 报告，内部异常为 `TimeoutException`。外部取消保留取消语义 |
+| `AdaptiveConcurrency` | true | 载荷遇到瞬时网络错误时将后续并发上限减半，最低为 1。连续成功 4 次后逐步加回一个名额，最高为 `Concurrency` |
 | `Retries` / `RetryBudget` | 2 / 16 | 每个对象最多重走两轮镜像。描述符、清单、ZIP 和散文件共享整次更新的追加请求预算，换镜像也计数 |
 | `MetadataBytes` | 8 MiB | 每份入口或清单的上限 |
 | `MaxBytes` / `MaxSetBytes` | 4 / 8 GiB | 单组及整套安装大小上限，传输和解压时另检查每项长度 |
 | `ReserveBytes` | 16 MiB | 预检时保留。Android 用 StatFs，宿主可通过 `AvailableBytes` 指定实际存储卷的可用字节 |
-| `CacheBytes` | 512 MiB | 按最近写入顺序保留对象和断点。开始和结束时清理，0 表示不跨次保留。下载期间的峰值可高于此值 |
+| `CacheBytes` | 512 MiB | 单独限制已验证的 .blob。设为 0 同时禁用跨次保留断点 |
+| `PartialCacheBytes` | 4 GiB | 按最后写入时间优先保留 .part。设为 0 仅禁用跨次续传。两类缓存分别在开始和结束时裁剪，传输中的峰值可能更高 |
+
+会话超时是协作式取消。宿主的 `Confirm` 应响应传入的令牌，避免弹窗一直占用写租约。同步业务回调、运行时构造及最终提交并不受一个强制中断计时器控制。移动端应按磁盘预算配置两类缓存、保留空间和下载期限。
+
+同一 SHA-256 的散文件跨分组合并请求。首选路径在镜像未命中时，其余分组提供的同摘要路径也可作为来源，共享追加请求预算。任何 401/403 都中断整次调度，取消并等待在途请求退出，保留原始异常及当前运行时。取消无法收回已经发送的请求。
 
 - 只有已知长度且有 SHA-256 的对象能续传。私有目录 `.downloads` 按摘要保存 `.part` 与 `.blob`。重新打开管理器仍可用同一路径续传。206 必须精确覆盖剩余区间，200 从头覆盖，416 或分段信息冲突则丢弃断点。无论是否跨镜像，完整摘要通过前都不可复用。命中缓存时再次检查长度和摘要，安装副本与缓存物理隔离。
-- 401/403 立即中止，404 优先换镜像。超时、连接错误、408、429 和 5xx 可切换镜像，重新开始一轮前指数退避并加入抖动。有效的 Retry-After 超过单次时限时停止该轮重试。网络和摘要错误共用预算。响应头超过声明长度时拒收，未知长度也按实际流入的块检查。
+- 401/403 立即中止，404 优先换镜像。超时、连接错误、408、429 和 5xx 可切换镜像，重新开始一轮前指数退避并加入抖动。有效的 Retry-After 超过 `TimeoutSeconds`时停止该轮重试。网络和摘要错误共用预算。响应头超过声明长度时拒收，未知长度也按实际流入的块检查。
 - 新版本集目录只有在框架持有标记、选择记录和备份写入成功且不再属于当前或回滚版本时才回收。迁移自旧版的未标记目录由宿主另行管理。缓存丢失只会导致重新下载。
 - 发布工具将 `archiveBytes`、`deltaFrom`、`deltaBytes`、`deltaSha256` 随描述符发布。上传器在切换入口前验证并上传声明的归档。CDN 应保留原始字节、支持 HTTP Range，并在所有镜像部署相同的不可变内容。即使不支持 Range 也可返回完整 200 响应。
 
@@ -134,11 +163,11 @@ var current = manager.Active;
 
 ## UPM 安装与版本兼容
 
-配套 [Transport 0.1.0-preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)。Demo 通过 UPM Git 标签直接引用三个新版包。
+配套 [Transport 0.1.0-preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)。Demo 通过 UPM Git 标签直接引用运行时、编辑器包和 Transport 的发布版本。
 
-Unity 6000.7 使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.4` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
+已发布的 Unity 6000.7 安装示例使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.5` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
 
-[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.4) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.4)
+[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.5) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.5)
 
 将下面的依赖合入项目 `Packages/manifest.json`，保留其余包。只使用 GGLua 时可单独安装。GGHotUpdate.Editor 需要 GGHotUpdate，后者需要显式提供 Transport 和 Versioning 的 Git 来源。可对照 [Demo 清单](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/manifest.json) 与 [依赖锁](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/packages-lock.json)。
 
@@ -147,9 +176,9 @@ Unity 6000.7 使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.4` 及
   "dependencies": {
     "com.gonglei.ggframework.ggresource.versioning": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#fb82f48dd87934ad800cc98716f3bf1b920df46a",
     "com.gonglei.ggframework.ggnetwork.transport": "https://github.com/gonglei007/GGFramework-GGNetwork.git?path=/Transport#transport-v0.1.0-preview.6",
-    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.4",
+    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.5",
     "com.gonglei.ggframework.gglua": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/Lua#lua-v0.1.0-preview.1",
-    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.4"
+    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.5"
   }
 }
 ```

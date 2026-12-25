@@ -89,6 +89,8 @@ namespace GGFramework.GGHotUpdate
             token.ThrowIfCancellationRequested();
             if (Active != null) return true;
             selection = ReadSelection(out var commit);
+            try { await Task.Run(() => store.RecoverPending(selection, token), token); }
+            catch (Exception error) when (ReleaseSetStore.IsRecoverable(error)) { LastCleanupError = error; }
             if (selection.active == null) return false;
             try
             {
@@ -170,13 +172,24 @@ namespace GGFramework.GGHotUpdate
                         if (!release.groups.All(g => local.release.groups.Any(old => old.group == g.group &&
                             old.version == g.version && old.manifestSha256 == g.manifestSha256)))
                             throw new InvalidDataException("A published release ID cannot be reused");
+                        // A verified offline fallback is not necessarily the durable choice.
+                        // Reuse its VM, but require a real commit before acknowledging the server.
+                        if (IsMemoryOnly)
+                        {
+                            try { await CommitAsync(Active, selection, Commit.Required, token); }
+                            catch (Exception error) when (ReleaseSetStore.IsStorageError(error))
+                            {
+                                PersistenceError = error;
+                                throw;
+                            }
+                        }
                         return UpdateStatus.Current;
                     }
                 }
 
                 var next = new ReleasePointer { id = Guid.NewGuid().ToString("N") };
                 string dir = store.PathFor(next);
-                Directory.CreateDirectory(dir);
+                store.Begin(next);
                 try
                 {
                     var contents = await session.Prepare(release.groups, dir,
@@ -208,50 +221,56 @@ namespace GGFramework.GGHotUpdate
             var runtime = await prepare(view, token) ?? throw new InvalidDataException("Missing release runtime");
             var old = Active;
             if (ReferenceEquals(runtime, old?.Runtime)) throw new InvalidOperationException("Expected an isolated runtime");
+            var candidate = new ActiveRelease<T>(view, runtime);
             try
             {
-                var candidate = new ActiveRelease<T>(view, runtime);
-                var pointers = new ReleaseSelection { active = next, previous = previous };
-                token.ThrowIfCancellationRequested();
-                // Flush the selector out of band. Only the final rename and runtime swap
-                // are synchronous on Unity's thread, with no yield after reauthorization.
-                bool memoryOnly = commit == Commit.MemoryOnly;
-                string temp = null;
-                try
-                {
-                    if (commit == Commit.Required || commit == Commit.Repair)
-                    {
-                        try { temp = await Task.Run(() => store.PrepareSelection(pointers), token); }
-                        catch (Exception error) when (commit == Commit.Repair && ReleaseSetStore.IsStorageError(error))
-                        {
-                            PersistenceError = error;
-                            memoryOnly = true;
-                        }
-                    }
-                    var verified = await Task.Run(() => store.Verify(next, token), token);
-                    if (!Authorized(verified.release)) throw new UnauthorizedAccessException("Release authorization revoked");
-                    token.ThrowIfCancellationRequested();
-                    if (temp != null)
-                    {
-                        try { store.Select(temp); temp = null; }
-                        catch (Exception error) when (commit == Commit.Repair && ReleaseSetStore.IsStorageError(error))
-                        {
-                            PersistenceError = error;
-                            memoryOnly = true;
-                        }
-                    }
-                }
-                finally
-                {
-                    if (temp != null)
-                        try { File.Delete(temp); } catch (Exception e) { LastCleanupError = e; }
-                }
-                IsMemoryOnly = memoryOnly;
-                selection = pointers;
-                Active = candidate;
+                await CommitAsync(candidate, new ReleaseSelection { active = next, previous = previous }, commit, token);
             }
             catch { Close(runtime); throw; }
-            Close(old?.Runtime);
+        }
+
+        private async Task CommitAsync(ActiveRelease<T> candidate, ReleaseSelection pointers,
+            Commit commit, CancellationToken token)
+        {
+            var old = Active;
+            token.ThrowIfCancellationRequested();
+            // Flush the selector out of band. Only the final rename and runtime swap
+            // are synchronous on Unity's thread, with no yield after reauthorization.
+            bool memoryOnly = commit == Commit.MemoryOnly;
+            string temp = null;
+            try
+            {
+                if (commit == Commit.Required || commit == Commit.Repair)
+                {
+                    try { temp = await Task.Run(() => store.PrepareSelection(pointers), token); }
+                    catch (Exception error) when (commit == Commit.Repair && ReleaseSetStore.IsStorageError(error))
+                    {
+                        PersistenceError = error;
+                        memoryOnly = true;
+                    }
+                }
+                var verified = await Task.Run(() => store.Verify(pointers.active, token), token);
+                if (!Authorized(verified.release)) throw new UnauthorizedAccessException("Release authorization revoked");
+                token.ThrowIfCancellationRequested();
+                if (temp != null)
+                {
+                    try { store.Select(temp); temp = null; }
+                    catch (Exception error) when (commit == Commit.Repair && ReleaseSetStore.IsStorageError(error))
+                    {
+                        PersistenceError = error;
+                        memoryOnly = true;
+                    }
+                }
+            }
+            finally
+            {
+                if (temp != null)
+                    try { File.Delete(temp); } catch (Exception e) { LastCleanupError = e; }
+            }
+            IsMemoryOnly = memoryOnly;
+            selection = pointers;
+            Active = candidate;
+            if (!ReferenceEquals(candidate, old)) Close(old?.Runtime);
             if (!IsMemoryOnly)
             {
                 try { PersistenceError = await Task.Run(() => store.Mirror(selection)); }
