@@ -56,6 +56,32 @@ namespace GGFramework.GGResource.Loading.Tests
         }
 
         [Test]
+        public void UnbindingOneTargetKeepsOtherReadersAndTheBorrowedEntry()
+        {
+            var other = new GameObject();
+            try
+            {
+                loader.Load("shared", view);
+                loader.Load("shared", other);
+                loader.Unbind(view);
+                Assert.AreEqual(1, loader.PendingReaders);
+                Assert.AreEqual(1, replies.Count);
+                var asset = NewAsset();
+                replies[0](asset, 1, null);
+                Assert.AreSame(asset, bound);
+                Assert.AreEqual(1, loader.GroupEntries);
+                Assert.AreEqual(0, released.Count);
+                loader.BeginGroup("next");
+                Assert.AreEqual(0, loader.GroupEntries);
+                Assert.AreSame(asset, loader.Cached("shared"));
+                Assert.AreEqual(1, loader.GroupEntries);
+                loader.Dispose();
+                Assert.AreEqual(1, released.Count);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(other); }
+        }
+
+        [Test]
         public void SharedReadCannotOverwriteNewTarget()
         {
             loader.Load("a", view);

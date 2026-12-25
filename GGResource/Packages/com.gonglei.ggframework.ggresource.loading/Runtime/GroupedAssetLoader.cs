@@ -21,7 +21,7 @@ namespace GGFramework.GGResource.Loading
 
         readonly ResourceRequestQueue<string, PendingRead> queue;
         readonly BudgetedResourceCache<string, T> cache;
-        readonly Dictionary<TTarget, string> bindings = new();
+        readonly Dictionary<TTarget, PendingRead> bindings = new();
         readonly GenerationScope generation = new();
         readonly ResourceGroups groups = new((bundle, path, asset, done) =>
             done(new InvalidOperationException("Use the configured asset reader.")));
@@ -43,7 +43,7 @@ namespace GGFramework.GGResource.Loading
         }
 
         public string Group { get; private set; } = "initial";
-        public int GroupEntries => groups.GetTable(Group, tag).Count;
+        public int GroupEntries => groups.EntryCount(Group, tag);
         public GenerationToken Token => generation.Capture();
         public int CachedCount => cache.Count;
         public int Pending => queue.PendingCount;
@@ -65,7 +65,7 @@ namespace GGFramework.GGResource.Loading
 
         void Publish(string key, T asset)
         {
-            if (groups.Find(Group, tag, key)?.assetObject != asset)
+            if (groups.FindAsset(Group, tag, key) != asset)
                 groups.Put(Group, tag, new GroupResource(Group, key, asset), ownsAsset: false);
         }
 
@@ -78,7 +78,9 @@ namespace GGFramework.GGResource.Loading
 
         public void Unbind(TTarget target)
         {
-            if (!ReferenceEquals(target, null)) bindings.Remove(target);
+            if (ReferenceEquals(target, null) || !bindings.Remove(target, out var read)) return;
+            // A shared read may keep running, but must no longer retain this target.
+            if (read.Readers.Remove(target, out var listener)) listener.Dispose();
         }
 
         /// <summary>A null target requests a preload. A later binding supersedes the old one.</summary>
@@ -98,21 +100,21 @@ namespace GGFramework.GGResource.Loading
             var lease = queue.GetOrCreate(key, () => new PendingRead());
             if (target)
             {
-                bindings[target] = key;
+                bindings[target] = lease.Value;
                 var readers = lease.Value.Readers;
                 if (!readers.ContainsKey(target))
-                    readers.Add(target, groups.Listen(Group, tag, key, entry =>
+                    readers.Add(target, groups.ListenAsset(Group, tag, key, asset =>
                     {
-                        if (!queue.IsCurrent(lease) || !Matches(target, key)) return;
+                        if (!queue.IsCurrent(lease) || !Matches(target, lease.Value)) return;
                         bindings.Remove(target);
-                        if (target) apply(target, (T)entry.assetObject);
+                        if (target) apply(target, (T)asset);
                     }));
             }
             Pump();
         }
 
-        bool Matches(TTarget target, string key) =>
-            bindings.TryGetValue(target, out var current) && current == key;
+        bool Matches(TTarget target, PendingRead read) =>
+            bindings.TryGetValue(target, out var current) && ReferenceEquals(current, read);
 
         void Pump() => queue.Pump(lease =>
         {
@@ -168,7 +170,7 @@ namespace GGFramework.GGResource.Loading
                     foreach (var reader in lease.Value.Readers)
                     {
                         reader.Value.Dispose();
-                        if (Matches(reader.Key, key)) bindings.Remove(reader.Key);
+                        if (Matches(reader.Key, lease.Value)) bindings.Remove(reader.Key);
                     }
                     try { lease.Value.Handle?.Dispose(); }
                     finally { Pump(); }

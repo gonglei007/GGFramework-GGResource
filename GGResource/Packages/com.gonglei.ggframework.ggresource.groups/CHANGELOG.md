@@ -1,5 +1,9 @@
 # GGResource Groups 变更记录
 
+## 0.1.0-preview.3
+
+新增 EntryCount 和 ListenAsset。Loading 查询数量和订阅资产时不再访问可变表与条目。
+
 ## 0.1.0-preview.2 · 2026-12-20
 
 - 首次将 `FindAsset` 即时借用与 `AcquireAsset` 一次性持有接口纳入发布标签。兼容旧 Listen、Retain、Release 和条目查询。

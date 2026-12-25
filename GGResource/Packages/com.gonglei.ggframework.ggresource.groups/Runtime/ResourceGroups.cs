@@ -243,6 +243,17 @@ namespace GGFramework.GGResource.Groups
             return table;
         }
 
+        /// <summary>Count registered entries without creating or exposing a table.</summary>
+        public int EntryCount(string group, TTag tag) =>
+            tables.TryGetValue((group, tag), out var table) ? table.Count : 0;
+
+        /// <summary>Borrow the next matching asset once. Disposal only cancels a pending callback.</summary>
+        public IDisposable ListenAsset(string group, TTag tag, string name, Action<Object> callback)
+        {
+            if (callback == null) throw new ArgumentNullException(nameof(callback));
+            return Listen(group, tag, name, entry => callback(entry.assetObject));
+        }
+
         public TEntry Find(string group, TTag tag, string name) =>
             tables.TryGetValue((group, tag), out var table) && table.TryGetValue(name, out var entry) ? entry : null;
 

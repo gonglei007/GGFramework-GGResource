@@ -5,7 +5,7 @@
 在 Package Manager 中选择 **Install package from git URL**。有自定义 asmdef 时引用上面的程序集。
 
 ```text
-https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.groups#groups-v0.1.0-preview.2
+https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.groups#groups-v0.1.0-preview.3
 ```
 
 <a id="asset-lookup-and-lifetime-on-main"></a>
@@ -18,6 +18,7 @@ https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packag
 | --- | --- |
 | `FindAsset` / `Find` | 立即借用对象或条目，未命中返回 null，不增加引用。需要条目元数据时使用后者。 |
 | `AcquireAsset` / `Listen(..., retain: true)` | 一次订阅，交付前先计入一份持有。命中缓存时在返回句柄之前同步回调。未命中则等候后续发布。两者都不会启动读取。 |
+| `EntryCount` / `ListenAsset` | 只读计数或一次性借用资产。计数不创建表，取消监听不会释放缓存对象。 |
 | `Listen(...)` | 默认只监听一次，回调内借用条目。需要跨帧使用时显式持有。 |
 | 句柄 `Dispose()` | 交付前撤销本次等待，交付后归还当时绑定的条目。重复调用安全。其他监听及在途读取继续。 |
 | `Add` / `Start` | 登记并处理请求。每组串行，不同组可并行。再次 Start 会重新遍历已登记请求，缓存命中可同步完成。 |

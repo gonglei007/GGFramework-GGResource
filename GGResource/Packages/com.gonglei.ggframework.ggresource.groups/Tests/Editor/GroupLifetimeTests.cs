@@ -28,6 +28,26 @@ public class GroupLifetimeTests
         groups.Put(Group, Tag, new GroupResource("ui", Key, new TextAsset(value) { name = Key }));
 
     [Test]
+    public void AssetOnlyObserverCanCancelAndNeverTakesOwnership()
+    {
+        int calls = 0;
+        Assert.AreEqual(0, groups.EntryCount(Group, Tag));
+        groups.ListenAsset(Group, Tag, Key, _ => Assert.Fail("Cancelled observer ran")).Dispose();
+        Object received = null;
+        var wait = groups.ListenAsset(Group, Tag, Key, asset => { calls++; received = asset; });
+        var row = Put();
+        Assert.AreSame(row.assetObject, received);
+        Assert.AreEqual(1, groups.EntryCount(Group, Tag));
+        Assert.AreEqual(0, row.refCount);
+        wait.Dispose();
+        Assert.AreSame(received, groups.FindAsset(Group, Tag, Key));
+        Put("replacement");
+        Assert.AreEqual(1, calls);
+        groups.Clear(Group);
+        Assert.AreEqual(0, groups.EntryCount(Group, Tag));
+    }
+
+    [Test]
     public void BorrowDoesNotRetainAndCachedDeliveryIsInline()
     {
         Assert.That(groups.FindAsset(Group, Tag, Key), Is.Null);

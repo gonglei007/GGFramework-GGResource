@@ -1,19 +1,19 @@
-# GGResource Loading 0.1.0
+# GGResource Loading 0.1.1
 
-将以下依赖合并到 Unity 工程 Packages/manifest.json，提交生成的锁文件。也可从 Release 下载 UPM 归档，通过 Package Manager 安装，先安装 Core 和 Groups。
+将以下依赖合并到 Unity 工程 Packages/manifest.json，提交生成的锁文件。先安装 Core 和 Groups。取消目标绑定时立即撤销其订阅，保留其他目标和预加载。
 
 ```json
 {
   "dependencies": {
     "com.gonglei.ggframework.core": "https://github.com/gonglei007/GGFramework-Core.git#v0.4.0-preview.3",
-    "com.gonglei.ggframework.ggresource.groups": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.groups#groups-v0.1.0-preview.1",
-    "com.gonglei.ggframework.ggresource.loading": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.loading#loading-v0.1.0",
+    "com.gonglei.ggframework.ggresource.groups": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.groups#groups-v0.1.0-preview.3",
+    "com.gonglei.ggframework.ggresource.loading": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.loading#loading-v0.1.1",
     "com.unity.modules.unitywebrequest": "1.0.0"
   }
 }
 ```
 
-Unity 6000.3.13f1 起。宿主显式安装 Core 0.4.0-preview.3、GGResource Groups 0.1.0-preview.1 和 UnityWebRequest 模块。
+Unity 6000.3.13f1 起。宿主显式安装 Core 0.4.0-preview.3、GGResource Groups 0.1.0-preview.3 和 UnityWebRequest 模块。
 
 | 框架机制 | 宿主决策 | 兼容约束 |
 | --- | --- | --- |
