@@ -3,6 +3,11 @@
 using GGFramework.GGHotUpdate;
 
 string root = args[0], phase = args[1];
+if (phase.StartsWith("manager-"))
+{
+    await CandidateProbe.Run(root, phase);
+    return;
+}
 var store = new ReleaseSetStore(root, "1.2.3", new[] { "table" });
 using var lease = store.Acquire();
 

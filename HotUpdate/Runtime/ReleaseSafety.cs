@@ -64,7 +64,7 @@ namespace GGFramework.GGHotUpdate
     internal sealed class ReleaseSafety
     {
         [Serializable]
-        private sealed class Journal
+        private class LegacyJournal
         {
             public string channel, platform, fingerprint, pending, healthy, checksum;
             public long sequence;
@@ -72,10 +72,31 @@ namespace GGFramework.GGHotUpdate
             public string[] denied = Array.Empty<string>();
         }
 
+        [Serializable]
+        private sealed class Failure
+        {
+            public string version;
+            public int count;
+        }
+
+        [Serializable]
+        private sealed class Journal : LegacyJournal
+        {
+            public int schema;
+            public Failure[] failures;
+            public string priorHealthy;
+        }
+
+        // A verified withdrawal takes effect before either write. A second copy survives
+        // a locked primary journal or termination between the two atomic replacements.
+        private Journal withdrawal;
+        private string Intent => path + ".withdrawal";
+        private bool intentWritten;
+        private readonly System.Collections.Generic.HashSet<string> counted = new();
+
         private readonly string path;
         private readonly ReleaseProtection policy;
         private Journal state;
-        private string startedHere;
         private readonly Action<string, string, string> report;
 
         internal static string PathFor(string root) => Path.Combine(root, "release-safety.json");
@@ -93,62 +114,141 @@ namespace GGFramework.GGHotUpdate
                 policy.keys.Select(k => k.id).Distinct().Count() != policy.keys.Length)
                 throw new ArgumentException("Invalid release protection settings");
 
-            string text;
-            try { text = File.ReadAllText(path); }
-            catch (FileNotFoundException)
+            string text = ReadOptional(path);
+            string intent = ReadOptional(Intent);
+            if (text == null)
             {
-                if (File.Exists(Path.Combine(root, "release-selection.json")) ||
+                if (intent != null || File.Exists(Path.Combine(root, "release-selection.json")) ||
                     File.Exists(Path.Combine(root, "release-selection.json.bak")))
                     throw new InvalidDataException("Missing safety journal. Use a separate root for protected releases.");
-                Save(new Journal { channel = policy.channel, platform = policy.platform });
+                Save(new Journal { channel = policy.channel, platform = policy.platform,
+                    schema = 7, failures = Array.Empty<Failure>() });
                 return;
             }
-            state = JsonUtility.FromJson<Journal>(text);
-            if (state == null || state.channel != policy.channel || state.platform != policy.platform ||
-                state.denied == null || state.attempts < 0 || state.sequence < 0 ||
-                state.sequence > 0 && string.IsNullOrEmpty(state.fingerprint))
-                throw new InvalidDataException("Invalid or mismatched safety journal");
-            string expected = state.checksum;
-            state.checksum = "";
-            if (string.IsNullOrEmpty(expected) || expected != Digest(Encoding.UTF8.GetBytes(JsonUtility.ToJson(state))))
-                throw new InvalidDataException("Corrupt safety journal");
-            state.checksum = expected;
-            if (!string.IsNullOrEmpty(state.pending) && state.attempts >= policy.failureLimit)
+            state = Decode(text);
+            if (intent != null)
             {
-                string failed = state.pending;
+                withdrawal = Decode(intent);
+                if (withdrawal.sequence < state.sequence ||
+                    withdrawal.sequence == state.sequence && withdrawal.fingerprint != state.fingerprint ||
+                    state.denied.Except(withdrawal.denied).Any())
+                    throw new InvalidDataException("Conflicting withdrawal journal");
+                intentWritten = true;
+                EnsureDurable();
+            }
+            // Only the last open startup at process exit counts. Switching from a restored
+            // VM to a candidate in the same launch does not charge the restored version.
+            if (!string.IsNullOrEmpty(state.pending))
+            {
                 var next = Copy();
-                next.denied = next.denied.Append(failed).Distinct().ToArray();
+                string failed = state.pending;
+                Record(next, failed, state.attempts);
                 ClearPending(next);
                 Save(next);
-                report("quarantined", failed, "unconfirmed-starts");
+                if (Blocked(failed)) report("quarantined", failed, "unconfirmed-starts");
             }
+        }
+
+        private static string ReadOptional(string file)
+        {
+            try { return File.ReadAllText(file); }
+            catch (FileNotFoundException) { return null; }
+        }
+
+        private static string Checksum(LegacyJournal value)
+        {
+            value.checksum = "";
+            return Digest(Encoding.UTF8.GetBytes(JsonUtility.ToJson(value)));
+        }
+
+        private Journal Decode(string text)
+        {
+            var value = JsonUtility.FromJson<Journal>(text);
+            if (value == null || value.channel != policy.channel || value.platform != policy.platform ||
+                value.denied == null || value.attempts < 0 || value.sequence < 0 ||
+                value.sequence > 0 && string.IsNullOrEmpty(value.fingerprint))
+                throw new InvalidDataException("Invalid or mismatched safety journal");
+            string expected = value.checksum;
+            // Verify preview.6 in its original field order before adding any new fields.
+            bool legacy = value.schema == 0 && !text.Contains("\"schema\"");
+            if (string.IsNullOrEmpty(expected) || expected != Checksum(legacy ?
+                JsonUtility.FromJson<LegacyJournal>(text) : value))
+                throw new InvalidDataException("Corrupt safety journal");
+            if (legacy)
+            {
+                value.schema = 7;
+                value.failures = Array.Empty<Failure>();
+                value.priorHealthy = "";
+            }
+            if (value.schema != 7 || value.failures == null ||
+                value.failures.Any(f => f == null || string.IsNullOrEmpty(f.version) || f.count <= 0))
+                throw new InvalidDataException("Invalid startup history");
+            value.checksum = expected;
+            return value;
         }
 
         private Journal Copy() => JsonUtility.FromJson<Journal>(JsonUtility.ToJson(state));
 
         private void Save(Journal next)
         {
-            next.checksum = "";
-            next.checksum = Digest(Encoding.UTF8.GetBytes(JsonUtility.ToJson(next)));
+            next.checksum = Checksum(next);
             ReleaseSetStore.Replace(path, next, default);
             state = next;
         }
 
-        internal bool Blocked(string version) => state.denied.Contains(version);
-        internal bool Healthy(string version) => version == state.healthy && !Blocked(version);
-
-        internal Action Begin(string version)
+        internal void EnsureDurable()
         {
+            if (withdrawal == null) return;
+            if (!intentWritten)
+            {
+                withdrawal.checksum = Checksum(withdrawal);
+                ReleaseSetStore.Replace(Intent, withdrawal, default);
+                intentWritten = true;
+            }
+            Save(withdrawal);
+            File.Delete(Intent);
+            withdrawal = null;
+            intentWritten = false;
+        }
+
+        internal bool Blocked(string version) => (withdrawal ?? state).denied.Contains(version);
+        internal bool Healthy(string version) =>
+            (version == state.healthy || version == state.priorHealthy) && !Blocked(version);
+
+        private void Record(Journal next, string version, int count)
+        {
+            next.failures = next.failures.Where(f => f.version != version).ToArray();
+            if (count >= policy.failureLimit)
+                next.denied = next.denied.Append(version).Distinct().ToArray();
+            else if (count > 0 && !next.denied.Contains(version))
+                next.failures = next.failures.Append(new Failure { version = version, count = count }).ToArray();
+        }
+
+        internal Action<bool> Begin(string version)
+        {
+            EnsureDurable();
             Check(version);
             var prior = state;
-            var priorStarted = startedHere;
             var next = Copy();
-            next.attempts = next.pending == version ? checked(next.attempts + (startedHere == version ? 0 : 1)) : 1;
+            next.attempts = checked(1 + (next.failures.FirstOrDefault(f => f.version == version)?.count ?? 0));
             next.pending = version;
             Save(next);
             report("startup", version, null);
-            startedHere = version;
-            return () => { Save(prior); startedHere = priorStarted; };
+            return contentFailure =>
+            {
+                if (!contentFailure || counted.Contains(version))
+                {
+                    Save(prior);
+                    return;
+                }
+                // Preserve the other, still live VM's confirmation while remembering a
+                // deterministic factory rejection. IO and cancellation never charge it.
+                var failed = JsonUtility.FromJson<Journal>(JsonUtility.ToJson(prior));
+                Record(failed, version, next.attempts);
+                Save(failed);
+                counted.Add(version);
+                if (Blocked(version)) report("quarantined", version, "invalid-content");
+            };
         }
 
         private static void ClearPending(Journal next)
@@ -162,10 +262,17 @@ namespace GGFramework.GGHotUpdate
             Check(version);
             if (state.pending != version) throw new InvalidOperationException("No matching startup");
             var next = Copy();
-            if (healthy) next.healthy = version;
+            if (healthy)
+            {
+                Record(next, version, 0);
+                if (next.healthy != version)
+                {
+                    if (!Blocked(next.healthy)) next.priorHealthy = next.healthy;
+                    next.healthy = version;
+                }
+            }
             ClearPending(next);
             Save(next);
-            startedHere = null;
             report(healthy ? "healthy" : "abandoned", version, null);
         }
 
@@ -216,9 +323,15 @@ namespace GGFramework.GGHotUpdate
             }
         }
 
-        internal ReleaseSet Accept(string proof, out bool eligible)
+        internal ReleaseSet Accept(string proof, out bool eligible, bool distinguishStale = false)
         {
+            EnsureDurable();
             var grant = Verify(proof, out var fingerprint);
+            if (distinguishStale && grant.sequence < state.sequence)
+            {
+                eligible = false;
+                return null;
+            }
             if (grant.sequence < state.sequence || grant.sequence == state.sequence && fingerprint != state.fingerprint)
                 throw new InvalidDataException("Stale or conflicting release sequence");
             if (grant.sequence > state.sequence)
@@ -227,8 +340,14 @@ namespace GGFramework.GGHotUpdate
                 next.sequence = grant.sequence;
                 next.fingerprint = fingerprint;
                 next.denied = next.denied.Concat(grant.revoked).Distinct().ToArray();
-                Save(next);
-                foreach (var id in grant.revoked) report("withdrawn", id, null);
+                var added = grant.revoked.Except(state.denied).ToArray();
+                if (added.Length == 0) Save(next);
+                else
+                {
+                    withdrawal = next;
+                    EnsureDurable();
+                }
+                foreach (var id in added) report("withdrawn", id, null);
             }
             eligible = grant.rollout == 100 || policy.bucket >= 0 && policy.bucket < grant.rollout;
             return grant.release;

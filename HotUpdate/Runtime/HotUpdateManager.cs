@@ -81,7 +81,7 @@ namespace GGFramework.GGHotUpdate
             try
             {
                 if (protection != null) safety = new ReleaseSafety(store.Root, protection, Report);
-                else if (File.Exists(ReleaseSafety.PathFor(store.Root)))
+                else if (File.Exists(ReleaseSafety.PathFor(store.Root)) || File.Exists(ReleaseSafety.PathFor(store.Root) + ".withdrawal"))
                     throw new InvalidOperationException("Cannot open a protected release root without its policy");
             }
             catch { lease.Dispose(); throw; }
@@ -128,6 +128,7 @@ namespace GGFramework.GGHotUpdate
         private async Task<bool> RestoreCore(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
+            safety?.EnsureDurable();
             if (Active != null) return true;
             selection = ReadSelection(out var commit);
             try { await Task.Run(() => store.RecoverPending(selection, token), token); }
@@ -170,6 +171,7 @@ namespace GGFramework.GGHotUpdate
             try
             {
                 token.ThrowIfCancellationRequested();
+                safety?.EnsureDurable();
                 if (Active == null) selection = ReadSelection(out _);
                 if (selection.previous == null) return false;
                 await Activate(selection.previous, selection.active, Commit.Required, token);
@@ -191,6 +193,7 @@ namespace GGFramework.GGHotUpdate
                 if (o.AllowLegacyMd5) throw new ArgumentException("Release sets require SHA-256");
                 // Keep a supplied policy for later offline rollbacks on this instance.
                 if (o.Authorize != null) updatePolicy = o.Authorize;
+                safety?.EnsureDurable();
                 if (safety == null) await RestoreCore(token);
                 o.Progress?.Invoke("check", 0, 1);
                 UpdateClient.CheckOrigin(endpoint);
@@ -211,7 +214,7 @@ namespace GGFramework.GGHotUpdate
                     release = JsonUtility.FromJson<ReleaseSet>(json) ?? throw new InvalidDataException("Missing release");
                 else
                 {
-                    try { release = safety.Accept(json, out eligible); }
+                    try { release = safety.Accept(json, out eligible, o.RestoreOnStaleGrant); }
                     catch (Exception e) when (ReleaseSetStore.IsStorageError(e))
                     {
                         // A learned withdrawal could not be made durable. Do not run the old VM.
@@ -220,6 +223,14 @@ namespace GGFramework.GGHotUpdate
                         Close(stale?.Runtime);
                         PersistenceError = e;
                         throw;
+                    }
+                    // Only a verified, strictly older edge response permits this fallback.
+                    // Never accept its content or lower the durable sequence floor.
+                    if (release == null)
+                    {
+                        Report("stale", null, "older-sequence");
+                        await RestoreCore(token);
+                        throw new InvalidDataException("Stale release sequence");
                     }
                     // Apply withdrawals before touching any cached VM, even out of cohort.
                     if (Active != null && safety.Blocked(Active.Files.Version))
@@ -256,7 +267,8 @@ namespace GGFramework.GGHotUpdate
                     if (sameVersion && !release.groups.All(g => local.release.groups.Any(old => old.group == g.group &&
                         old.version == g.version && old.manifestSha256 == g.manifestSha256)))
                         throw new InvalidDataException("A published release ID cannot be reused");
-                    if (sameVersion && (safety == null || local.proof == json))
+                    bool identical = sameVersion && JsonUtility.ToJson(local.release) == JsonUtility.ToJson(release);
+                    if (sameVersion && (safety == null || identical))
                     {
                         // A verified offline fallback is not necessarily the durable choice.
                         // Reuse its VM, but require a real commit before acknowledging the server.
@@ -268,6 +280,16 @@ namespace GGFramework.GGHotUpdate
                                 PersistenceError = error;
                                 throw;
                             }
+                        }
+                        if (safety != null && local.proof != json)
+                        {
+                            // Grant renewal is independent of the immutable catalog and selector.
+                            // Verify the replacement against the installed manifests before publishing.
+                            local.proof = json;
+                            safety.VerifySaved(local);
+                            string sidecar = Path.Combine(store.PathFor(selection.active), ".grant");
+                            await Task.Run(() => ReleaseSetStore.Replace(sidecar, json, token), token);
+                            Report("renewed", release.version);
                         }
                         Report("current", release.version);
                         return UpdateStatus.Current;
@@ -314,6 +336,8 @@ namespace GGFramework.GGHotUpdate
             var catalog = store.Verify(pointer, token);
             if (safety != null)
             {
+                try { catalog.proof = File.ReadAllText(Path.Combine(store.PathFor(pointer), ".grant")); }
+                catch (FileNotFoundException) { /* No renewal. Use the original signed catalog. */ }
                 safety.VerifySaved(catalog);
                 for (int i = 0; i < catalog.contents.Length; i++)
                 {
@@ -342,10 +366,10 @@ namespace GGFramework.GGHotUpdate
                 var candidate = new ActiveRelease<T>(view, runtime);
                 await CommitAsync(candidate, new ReleaseSelection { active = next, previous = previous }, commit, token);
             }
-            catch
+            catch (Exception error)
             {
                 if (!ReferenceEquals(runtime, Active?.Runtime)) Close(runtime);
-                undo?.Invoke();
+                undo?.Invoke(runtime == null && error is InvalidDataException && !token.IsCancellationRequested);
                 throw;
             }
             Report("activated", view.Version, IsMemoryOnly ? "memory-only" : null);

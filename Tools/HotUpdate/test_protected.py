@@ -49,6 +49,16 @@ class ProtectedTests(unittest.TestCase):
         out.mkdir(exist_ok=True)
         (out / 's1.json').write_text(json.dumps(dict(version='s1', groups=groups)))
 
+    def test_pointer_names_are_never_immutable_versions(self):
+        for name in ("protected", "PrOtEcTeD", "current"):
+            path = self.root / "release-sets"
+            item = json.loads((path / "s1.json").read_bytes())
+            item["version"] = name
+            (path / (name + ".json")).write_text(json.dumps(item))
+            with self.assertRaisesRegex(ValueError, "Invalid release set"):
+                deploy(self.root, "release-sets", name, self.origin)
+            self.assertEqual(Handler.writes, [])
+
     def test_impossible_set_never_uploads(self):
         self.make_set(['1.2.*', '1.3.*', '*.*.*'])
         with self.assertRaisesRegex(ValueError, 'common client'):

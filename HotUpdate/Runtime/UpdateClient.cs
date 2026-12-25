@@ -38,6 +38,8 @@ namespace GGFramework.GGHotUpdate
         public long MaxSetBytes = 8L * 1024 * 1024 * 1024;
         public long CacheBytes = 512L * 1024 * 1024, ReserveBytes = 16L * 1024 * 1024;
         public int Concurrency = 4, RetryBudget = 16, MetadataBytes = 8 * 1024 * 1024;
+        // Protected sets only. Reject the stale grant but restore locally verified content.
+        public bool RestoreOnStaleGrant;
         public bool PreferFullArchive;
         public Func<string, long> AvailableBytes;
         public Action<DownloadProgress> TransferProgress;

@@ -2,9 +2,18 @@
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 
+## preview.7 启动恢复与撤回
+
+GGHotUpdate 与 GGHotUpdate.Editor 的发布版本为 `0.1.0-preview.7`。Transport 仍为 preview.6，Versioning 仍为 preview.1。接入、日志升级、断网与紧急撤回的故障处理见[生产保护手册](protected-release.md#preview7-启动与恢复)。可按[安装示例](#upm-安装与版本兼容)同时升级。
+
+- 同一次启动先恢复 v1 再进入 v2 工厂，各版本独立累计未确认次数。v2 达到阈值后禁止再次进入工厂。
+- v1、v2 依次确认后撤回 v2，安装 v3 时保留仍有效的 v1。只有重新验签、完整性校验及业务授权均通过才能执行。
+- 使用更高序号给完全相同的版本集续签，只原子更新授权文件。清单、组、兼容信息或镜像发生变化时仍执行原有校验及安装流程。
+- 发布工具与 Editor 保留版本集名 `current` 和 `protected`，不区分大小写。
+
 ## preview.6 生产保护
 
-运行时与编辑器均已发布 `0.1.0-preview.6`，可按[安装示例](#upm-安装与版本兼容)同时升级。新接入可参考[受保护发布与启动自救](protected-release.md)，包括签名命令、发布分桶、紧急撤回、跨进程启动确认、监控事件和预发验收。普通入口保留双向回滚，生产模式需要显式传入 ReleaseProtection，并使用独立的持久化目录与 protected.json。
+preview.6 引入以下生产保护能力。新接入可参考[受保护发布与启动自救](protected-release.md)，包括签名命令、发布分桶、紧急撤回、跨进程启动确认、监控事件和预发验收。普通入口保留双向回滚，生产模式需要显式传入 ReleaseProtection，并使用独立的持久化目录与 protected.json。
 
 本版同时修复断点空间重复预留、主备恢复后过期目录滞留、版本集兼容范围无交集和散文件来源耗尽后继续派发的问题。普通和受保护模式均生效。
 
@@ -187,9 +196,9 @@ var current = manager.Active;
 
 配套 [Transport 0.1.0-preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)。Demo 通过 UPM Git 标签直接引用运行时、编辑器包和 Transport 的发布版本。
 
-已发布的 Unity 6000.7 安装示例使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.6` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
+已发布的 Unity 6000.7 安装示例使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.7` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
 
-[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.6) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.6)
+[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.7) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.7)
 
 将下面的依赖合入项目 `Packages/manifest.json`，保留其余包。只使用 GGLua 时可单独安装。GGHotUpdate.Editor 需要 GGHotUpdate，后者需要显式提供 Transport 和 Versioning 的 Git 来源。可对照 [Demo 清单](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/manifest.json) 与 [依赖锁](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/packages-lock.json)。
 
@@ -198,9 +207,9 @@ var current = manager.Active;
   "dependencies": {
     "com.gonglei.ggframework.ggresource.versioning": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#fb82f48dd87934ad800cc98716f3bf1b920df46a",
     "com.gonglei.ggframework.ggnetwork.transport": "https://github.com/gonglei007/GGFramework-GGNetwork.git?path=/Transport#transport-v0.1.0-preview.6",
-    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.6",
+    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.7",
     "com.gonglei.ggframework.gglua": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/Lua#lua-v0.1.0-preview.1",
-    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.6"
+    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.7"
   }
 }
 ```

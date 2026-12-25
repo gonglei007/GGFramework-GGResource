@@ -141,7 +141,9 @@ namespace GGFramework.GGHotUpdate.Editor
             string root = Path.Combine(output, "release-sets");
             Directory.CreateDirectory(root);
             using var writer = new FileStream(Path.Combine(root, ".publish"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
-            if (string.Equals(version, "current", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Reserved set version");
+            if (string.Equals(version, "current", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(version, "protected", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Reserved set version");
             string path = Path.Combine(root, Segment(version) + ".json");
             if (File.Exists(path)) throw new IOException("Release set already exists");
             var entries = groups.Select(pair =>

@@ -1,5 +1,6 @@
 """Crash the writer at a transaction boundary and recover in a fresh process."""
 import json
+import hashlib
 import base64
 import time
 from publish import sign_set
@@ -25,8 +26,8 @@ class ProcessRecoveryTests(unittest.TestCase):
             raise RuntimeError("Requires .NET SDK 8 or newer")
         runtime = REPO / "HotUpdate/Runtime"
         manifest = REPO / "GGResource/Packages/com.gonglei.ggframework.ggresource.versioning/Runtime"
-        for source in [HERE / "RecoveryProbe.cs", runtime / "ReleaseSet.cs", runtime / "ReleaseSafety.cs",
-                       runtime / "ReleaseProtocol.cs", manifest / "BundleVersionManifest.cs"]:
+        for source in [HERE / "RecoveryProbe.cs", HERE / "CandidateProbe.cs",
+                       *runtime.glob("*.cs"), *manifest.glob("*.cs")]:
             shutil.copyfile(source, cls.build / source.name)
         (cls.build / "Recovery.csproj").write_text(f"""<Project Sdk="Microsoft.NET.Sdk">
           <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net{sdk}.0</TargetFramework>
@@ -46,17 +47,21 @@ class ProcessRecoveryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if phase == "recover" else 77)
         return self.root / candidate
 
-    def test_signed_grant_interop_and_process_death_after_startup(self):
+    def create_policy(self, key_id="demo"):
         openssl = shutil.which("openssl")
         self.assertIsNotNone(openssl)
-        key = self.root / "ephemeral.pem"
+        key = self.root / (key_id + ".pem")
         subprocess.run([openssl, "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
         modulus = subprocess.check_output([openssl, "rsa", "-in", str(key), "-noout", "-modulus"],
                                           text=True).strip().split("=")[1]
         policy = dict(channel="qa", platform="test", failureLimit=2, bucket=5,
-                      keys=[dict(id="demo", exponent="AQAB",
+                      keys=[dict(id=key_id, exponent="AQAB",
                                  modulus=base64.b64encode(bytes.fromhex(modulus)).decode())])
         (self.root / "keys.json").write_text(json.dumps(policy))
+        return openssl, key
+
+    def test_signed_grant_interop_and_process_death_after_startup(self):
+        openssl, key = self.create_policy()
         grant = sign_set(dict(version="s1", groups=[dict(group="table", version="v1", manifestSha256="0"*64)]),
                          key=key, key_id="demo", channel="qa", platform="test", sequence=1,
                          expires=int(time.time()) + 3600, revoked=["old"], rollout=10, openssl=openssl)
@@ -64,6 +69,73 @@ class ProcessRecoveryTests(unittest.TestCase):
         for phase, expected in [("start", 77), ("confirm", 0), ("start", 77), ("start", 77), ("recover", 0)]:
             result = subprocess.run(["dotnet", self.exe, self.root, "protected-" + phase, "unused"], timeout=20)
             self.assertEqual(result.returncode, expected)
+
+    def publish(self, key, version, sequence, key_id="demo"):
+        body = version.encode()
+        listing = f"x|{hashlib.sha256(body).hexdigest()}|{len(body)}\n".encode()
+        (self.root / "x").write_bytes(body)
+        (self.root / "files.txt").write_bytes(listing)
+        group = dict(group="table", version=version, plistName="files.txt", dataUrlList=["./"],
+                     enableClientVersions=["1.*.*"], manifestSha256=hashlib.sha256(listing).hexdigest())
+        grant = sign_set(dict(version=version, groups=[group]), key=key, key_id=key_id,
+                         channel="qa", platform="test", sequence=sequence,
+                         expires=int(time.time()) + 3600, revoked=["old"], rollout=100, openssl=shutil.which("openssl"))
+        (self.root / "signed.json").write_bytes(grant)
+
+    def manager(self, stage, expected=0):
+        result = subprocess.run(["dotnet", self.exe, self.root, "manager-" + stage, "unused"], timeout=30)
+        self.assertEqual(result.returncode, expected)
+
+    def test_renewal_survives_rotation_and_refuses_damaged_sidecar(self):
+        _, key = self.create_policy()
+        keys = self.root / "keys.json"
+        initial = json.loads(keys.read_bytes())
+        self.publish(key, "v1", 1)
+        self.manager("initial")
+        old_selection = (self.root / "release-selection.json").read_bytes()
+        _, rotated = self.create_policy("next")
+        new = json.loads(keys.read_bytes())
+        keys.write_text(json.dumps(dict(new, keys=initial["keys"] + new["keys"])))
+        self.publish(rotated, "v1", 2, "next")
+        self.manager("renew")
+        self.assertEqual(old_selection, (self.root / "release-selection.json").read_bytes())
+        keys.write_text(json.dumps(dict(new, minimumSequence=2)))
+        self.manager("offline")
+        # With both keys enabled, a broken renewal must still not revive the original grant.
+        keys.write_text(json.dumps(dict(new, keys=initial["keys"] + new["keys"])))
+        (self.root / json.loads(old_selection)["active"]["id"] / ".grant").write_text("{}")
+        self.manager("blocked")
+
+    def candidate_failure(self, phase, legacy=False):
+        _, key = self.create_policy()
+        journal = self.root / "release-safety.json"
+        self.publish(key, "v1", 1)
+        self.manager("initial")
+        self.publish(key, "v2", 2)
+        self.manager(phase, 77 if phase == "crash" else 0)
+        if legacy:
+            data = json.loads(journal.read_bytes())
+            original = {k: data[k] for k in ("channel", "platform", "fingerprint", "pending", "healthy",
+                                             "checksum", "sequence", "attempts", "denied")}
+            original["checksum"] = ""
+            raw = json.dumps(original, separators=(",", ":")).encode()
+            original["checksum"] = hashlib.sha256(raw).hexdigest()
+            journal.write_text(json.dumps(original))
+        self.manager(phase, 77 if phase == "crash" else 0)
+        self.manager("rescue")
+        result = json.loads(journal.read_bytes())
+        self.assertEqual(result["healthy"], "v1")
+        self.assertEqual(set(result["denied"]), {"old", "v2"})
+        self.assertEqual(result["schema"], 7)
+
+    def test_factory_process_death_before_commit(self):
+        self.candidate_failure("crash")
+
+    def test_factory_process_death_across_preview6_upgrade(self):
+        self.candidate_failure("crash", legacy=True)
+
+    def test_factory_rejection_counts_even_after_confirming_fallback(self):
+        self.candidate_failure("reject")
 
     def test_uncommitted_installs_are_collected_on_reopen(self):
         unknown = self.root / uuid.uuid4().hex

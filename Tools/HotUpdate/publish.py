@@ -214,7 +214,7 @@ def plan(root, group, version):
         descriptor = Path(root) / group / (segment(version) + ".json")
         payload = descriptor.read_bytes()
         release = json.loads(payload)
-        if version.lower() == "current" or release["version"] != version or not release["groups"]:
+        if version.lower() in ("current", "protected") or release["version"] != version or not release["groups"]:
             raise ValueError("Invalid release set")
         validate_targets(release)
         names = set()

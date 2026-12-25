@@ -208,7 +208,7 @@ namespace GGFramework.GGHotUpdate
 
         private static void Write(string file, object value)
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(JsonUtility.ToJson(value));
+            byte[] bytes = Encoding.UTF8.GetBytes(value as string ?? JsonUtility.ToJson(value));
             using var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             stream.Write(bytes, 0, bytes.Length);
             stream.Flush(true);

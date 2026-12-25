@@ -1,6 +1,34 @@
-# preview.6 受保护热更新接入与值班手册
+# 受保护热更新接入与值班手册
 
-适用于 GGHotUpdate 和 GGHotUpdate.Editor 0.1.0-preview.6 预发布包。传输层仍是 Transport 0.1.0-preview.6。示例面向配置表、AssetBundle 和 Lua 组成的完整版本集。
+当前预发布版为 GGHotUpdate 和 GGHotUpdate.Editor 0.1.0-preview.7。传输层仍是 Transport 0.1.0-preview.6。示例面向配置表、AssetBundle 和 Lua 组成的完整版本集。
+
+## preview.7 启动与恢复
+
+### 状态文件和升级
+
+升级时保留原有受保护根目录。旧版安全日志按 preview.6 的原始字段顺序验证校验和后读入，保留渠道、平台、授权序号、撤回名单、已确认版本和未确认次数。下一次写入采用 schema 7。旧日志没有记录的更早健康状态无法推断。应用版本回退时不要让旧运行时直接打开新版日志，也不要删除安全文件来清零序号。业务版本回退使用更高序号重新授权。
+
+| 数据 | 作用 | 故障处理 |
+| --- | --- | --- |
+| release-safety.json | 保存版本失败次数、当前尝试、最近确认的版本及上一健康标识 | 校验失败时停止受保护恢复，进入修复流程 |
+| release-safety.json.withdrawal | 新增撤回项时先写完整的下一份安全状态，主日志提交后移除 | 进程重开在加载运行时前重放。与主日志冲突则拒绝启动 |
+| release-selection.json 与 .bak | 指向当前安装和一个回退目标 | 候选未确认时，保留可用的已确认回退副本。两个指针都不可用时转入包内救援 |
+| 安装目录内 .grant | 仅在同一版本集续签时写入，保留原 .catalog 和指针摘要 | 每次恢复验证签名、范围、撤回和各组清单。无效的续签不能退回更早的授权 |
+
+### 计数和业务确认
+
+1. 上次进程退出留下的未确认尝试只计入对应版本。先恢复 v1 再准备 v2 不会覆盖已记录的 v2 失败次数。达到 failureLimit 后先隔离，再尝试工厂之外的可用版本。
+2. 工厂遇到可确定的内容错误应抛出 InvalidDataException。此类拒绝每个管理器对同一版本最多记一次。磁盘错误、已知取消、提交阶段错误不作为内容拒绝累计。工厂仍须自行释放未交付的 VM。
+3. 业务拿到候选后，完成表、Bundle、Lua 和首个可用业务场景验证再调用 ConfirmHealthy。明确的用户取消、登录拒绝等外部原因应在释放管理器前调用 AbandonStartup，只放弃本次尝试。正常的外部退出不能抹掉以往真正的失败。未知异常直接退出时保留未确认记录。
+4. v1、v2 都确认后，发布 v3 同时撤回 v2。恢复到仍受信任的 v1 后，即便尚未再次确认，v3 的回退目标也应保留 v1。若 v1 已过期、损坏或被策略禁止，则必须使用包内安全内容或修复页。
+
+### 网络与存储决策
+
+- 将下载预算设置在 UpdateOptions.SessionTimeoutSeconds，外部令牌留给用户取消和宿主生命周期。会话截止后抛出 IOException，允许使用原调用令牌恢复本地内容。已取消的调用不会触发离线回退。
+- 允许离线启动的业务可显式设置 RestoreOnStaleGrant。只对已验签且序号严格落后的入口尝试恢复本地版本，仍抛出 InvalidDataException 并上报 stale。未启用时保持旧行为。同序号冲突、验签失败、范围错误和过期授权均不触发此策略。
+- 新撤回项先进入内存禁用状态，再写撤回意图和主日志。任一写入失败关闭受影响的运行时，后续操作须先完成持久化。若连意图文件都无法创建，且设备在写入恢复前断电，无法靠本地文件证明曾收到撤回。高风险业务应要求重新联网确认，禁止无限期离线运行。
+- 续签只有在版本集描述完全相同、当前副本验证通过且用户符合放量条件时生效。返回 Current 并报告 renewed，不会调用安装工厂或预留整套复制空间。仍需要足够的日志和授权写入空间。已过期且无法恢复的副本不适用此快捷路径。
+- 发布前预留 current 和 protected 两个版本集名称。执行 `python -B -m unittest discover -s Tools/HotUpdate -p "test_*.py" -v`。CandidateProbe 在独立 .NET 子进程使用真实管理器、文件和签名，网络使用确定性文件夹具，Unity JSON 由字段序列化器替代。验证工厂提交前两次退出、第三次拒绝、从旧版日志升级，以及双公钥续签后移除旧钥、损坏续签时拒绝回退。Unity Demo 另测真实表、Bundle、Lua 和认证阶段。
 
 ## 选择入口和迁移方式
 
@@ -52,15 +80,24 @@ using var manager = new HotUpdateManager<GameContent>(
     persistentRoot, clientVersion, new[] { "table", "bundle", "asset" },
     PrepareIsolatedAsync, AuthorizeGroup, policy, OnReleaseEvent);
 try {
+    options.SessionTimeoutSeconds = 45;
+    options.RestoreOnStaleGrant = allowOffline;
     await manager.UpdateAsync(protectedEndpoint, options, token);
-} catch (IOException) when (manager.Active != null) {
+} catch (InvalidDataException) when (allowOffline && manager.Active != null) {
+    // 冷启动场景仅继续使用管理器已恢复并验证的本地内容，仍须记录拒绝原因。
+} catch (IOException) when (allowOffline && manager.Active != null) {
     // 仅在业务允许离线使用时继续。网络错误可保留已验证的本地运行时。
 }
 if (manager.Active == null) {
     ShowRepairOrBuiltInContent();
     return;
 }
-await EnterGameAndCheckLuaAsync(manager.Active.Runtime, token);
+try {
+    await EnterGameAndCheckLuaAsync(manager.Active.Runtime, token);
+} catch (OperationCanceledException) when (token.IsCancellationRequested) {
+    manager.AbandonStartup();
+    throw;
+}
 manager.ConfirmHealthy();
 await RunSessionAsync(token);
 ```
