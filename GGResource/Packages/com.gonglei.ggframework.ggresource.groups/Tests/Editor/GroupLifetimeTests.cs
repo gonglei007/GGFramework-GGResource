@@ -28,6 +28,51 @@ public class GroupLifetimeTests
         groups.Put(Group, Tag, new GroupResource("ui", Key, new TextAsset(value) { name = Key }));
 
     [Test]
+    public void LegacyReleaseMatchesTheOldestRetainedInstanceAcrossReplacements()
+    {
+        var original = Put();
+        groups.Retain(Group, Tag, Key);
+        var middle = Put("second");
+        groups.Retain(Group, Tag, Key);
+        var current = Put("third");
+        groups.Release(Group, Tag, Key);
+        Assert.IsTrue(original.assetObject == null);
+        Assert.AreEqual(0, original.refCount);
+        Assert.AreEqual(1, middle.refCount);
+        groups.Release(Group, Tag, Key);
+        Assert.IsTrue(middle.assetObject == null);
+        Assert.AreSame(current, groups.Find(Group, Tag, Key));
+        Assert.IsTrue(current.assetObject != null);
+    }
+
+    [Test]
+    public void TextureAndPrefabLeasesCannotReleaseAReplacementAfterClear()
+    {
+        var texture = new Texture2D(2, 2);
+        var prefab = new GameObject("hero");
+        groups.Put(Group, Tag, new GroupResource("first", Key, texture));
+        groups.Retain(Group, Tag, Key);
+        var lease = groups.AcquireAsset(Group, Tag, Key, _ => { });
+        groups.Put(Group, Tag, new GroupResource("second", Key, prefab));
+        var next = groups.AcquireAsset(Group, Tag, Key, _ => { });
+        groups.Release(Group, Tag, Key);
+        Assert.IsTrue(texture != null);
+        lease.Dispose();
+        lease.Dispose();
+        Assert.IsTrue(texture == null);
+        Assert.IsTrue(prefab != null);
+        groups.Retain(Group, Tag, Key);
+        groups.Clear(Group);
+        Assert.IsTrue(prefab == null);
+        var live = Put("new");
+        groups.Retain(Group, Tag, Key);
+        next.Dispose();
+        Assert.AreSame(live, groups.Find(Group, Tag, Key));
+        groups.Release(Group, Tag, Key);
+        Assert.IsTrue(live.assetObject == null);
+    }
+
+    [Test]
     public void AssetOnlyObserverCanCancelAndNeverTakesOwnership()
     {
         int calls = 0;
