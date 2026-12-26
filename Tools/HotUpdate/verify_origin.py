@@ -74,9 +74,11 @@ def exercise_rollout(root, origin, edge):
                 signed = publish_protected(root, version, origin, clients=["1.2.3"], initialize=seq == 1,
                     groups=["table", "bundle", "asset"], key=key, key_id="ephemeral",
                     channel="drill", platform="demo", sequence=seq, expires=int(time.time()) + 600,
-                    revoked=withdrawn, rollout=percent, openssl=openssl)
+                    revoked=withdrawn, rollout=percent, openssl=openssl,
+                    stable_version="v1" if percent < 100 else None, edge_urls=[edge], require_range=True)
                 digest = hashlib.sha256(signed).hexdigest()
                 result = check_edge(edge, digest, require_range=True)
+                assert {c["lane"] for c in result["checks"]} == ({"release", "stable"} if percent < 100 else {"release"})
                 assert result["sequence"] == seq and result["version"] == version
                 assert {c["group"] for c in result["checks"]} == {"table", "bundle", "asset"}
                 if last:

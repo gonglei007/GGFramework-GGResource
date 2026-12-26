@@ -138,6 +138,33 @@ class ProcessRecoveryTests(unittest.TestCase):
         self.manager("offline")
         self.assertNotIn("v1", json.loads((self.root / "release-safety.json").read_bytes())["denied"])
 
+    def test_restore_then_transfer_death_preserves_rescue(self):
+        self.interrupted("restore-kill")
+
+    def test_restore_then_prompt_death_preserves_rescue(self):
+        self.interrupted("restore-prompt")
+
+    def test_temporary_io_then_two_candidate_deaths(self):
+        self.temporary_read_error("temporary")
+
+    def test_busy_catalog_after_restore_then_two_candidate_deaths(self):
+        self.temporary_read_error("late-io")
+
+    def temporary_read_error(self, phase):
+        _, key = self.create_policy()
+        self.publish(key, "v1", 1)
+        self.manager("initial")
+        selection = self.root / "release-selection.json"
+        healthy = json.loads(selection.read_bytes())["active"]
+        self.publish(key, "v2", 2)
+        self.manager(phase, 77)
+        self.assertEqual(json.loads(selection.read_bytes())["previous"], healthy)
+        self.assertTrue((self.root / healthy["id"]).is_dir())
+        self.manager("reopen", 77)
+        self.manager("offline")
+        self.assertEqual(json.loads(selection.read_bytes())["active"], healthy)
+        self.assertIn("v2", json.loads((self.root / "release-safety.json").read_bytes())["denied"])
+
     def test_transfer_death_preserves_rescue(self):
         self.interrupted("kill")
 
@@ -170,13 +197,44 @@ class ProcessRecoveryTests(unittest.TestCase):
     def test_factory_rejection_counts_even_after_confirming_fallback(self):
         self.candidate_failure("reject")
 
+    def test_stable_grant_python_to_csharp_and_offline_restart(self):
+        openssl, key = self.create_policy()
+        self.publish(key, "v1", 1)
+        signed = self.root / "signed.json"
+        old = json.loads(base64.b64decode(json.loads(signed.read_bytes())["payload"]))
+        candidate = dict(old["release"], version="v2")
+        signed.write_bytes(sign_set(candidate, stable=old["release"], key=key, key_id="demo", channel="qa",
+                                    platform="test", sequence=2, expires=int(time.time())+3600, revoked=["old"],
+                                    rollout=5, openssl=openssl))
+        self.manager("stable")
+        self.manager("offline")
+        self.assertEqual(json.loads((self.root / "release-safety.json").read_bytes())["healthy"], "v1")
+
+    def test_package_integrity_online_gate_and_no_network(self):
+        _, key = self.create_policy()
+        self.publish(key, "v1", 1)
+        tree = self.root / "table" / "v1"
+        tree.mkdir(parents=True)
+        shutil.copyfile(self.root / "files.txt", tree / "files.txt")
+        (tree / "x").write_bytes(b"v0")
+        self.manager("package-invalid")
+        self.assertFalse((self.root / "release-selection.json").exists())
+        shutil.copyfile(self.root / "x", tree / "x")
+        keys = self.root / "keys.json"
+        initial = keys.read_bytes()
+        keys.write_text(json.dumps(dict(json.loads(initial), requireOnline=True)))
+        self.manager("package-online")
+        keys.write_bytes(initial)
+        self.manager("package-valid")
+        self.manager("offline")
+
     def test_mirror_health_and_separate_budgets(self):
         for mode in ["0", "408", "429", "500", "502", "503", "504", "digest", "404", "401", "403", "limit"]:
             with self.subTest(mode=mode):
                 self.root = self.build / uuid.uuid4().hex
                 self.root.mkdir()
                 lines = []
-                for index in range(20):
+                for index in range(50):
                     name = "item" + str(index)
                     body = name.encode()
                     (self.root / name).write_bytes(body)

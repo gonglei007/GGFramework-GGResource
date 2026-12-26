@@ -20,7 +20,7 @@ internal sealed class CandidateProbe : IDisposable
             if (mode == "digest") throw new TransferFailure("digest", 200, true);
             throw new TransferFailure("status", mode == "limit" ? 503 : int.Parse(mode));
         };
-        var options = new UpdateOptions { RetryBudget = 0, MirrorSwitchBudget = mode == "limit" ? 0 : 32 };
+        var options = new UpdateOptions { Concurrency = 1, RetryBudget = 0, MirrorSwitchBudget = mode == "limit" ? 0 : 32 };
         using var manager = new HotUpdateManager<CandidateProbe>(root, "1.2.3", new[] { "table" },
             (_, _) => Task.FromResult(new CandidateProbe()), null, null, e =>
             {
@@ -35,7 +35,7 @@ internal sealed class CandidateProbe : IDisposable
             if (await manager.UpdateAsync(endpoint, options) != UpdateStatus.Installed ||
                 mode == "limit" || mode == "401" || mode == "403")
                 throw new Exception("Incorrect installation");
-            int expected = mode == "404" ? 21 : 1;
+            int expected = mode == "404" ? 2 : 1;
             if (faults != expected || switches != expected || manager.LastObserverError != null)
                 throw new Exception($"Unexpected route {mode}: {faults}, {switches}");
         }
@@ -61,7 +61,10 @@ internal sealed class CandidateProbe : IDisposable
         using var manager = new HotUpdateManager<CandidateProbe>(root, "1.2.3", new[] { "table" },
             (view, _) =>
             {
-                if (view.Version == "v2" && phase != "manager-normal")
+                if (view.Version == "v1" && phase == "manager-temporary")
+                    throw new IOException("Temporary v1 read failure");
+                if (view.Version == "v2" && phase != "manager-normal" && phase != "manager-temporary" &&
+                    phase != "manager-reopen" && phase != "manager-late-io")
                 {
                     if (phase == "manager-classify") throw new InvalidOperationException("Bad bundle");
                     if (phase == "manager-reject") throw new InvalidDataException("Rejected content");
@@ -72,11 +75,58 @@ internal sealed class CandidateProbe : IDisposable
             }, null, policy);
         manager.ClassifyFactoryError = error => error is InvalidOperationException
             ? ReleaseFailureKind.RuntimeInitialization : ReleaseFailureKind.Unknown;
+        if (phase == "manager-stable")
+        {
+            if (await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json")) != UpdateStatus.Installed ||
+                manager.Active.Files.Version != "v1") throw new Exception("Did not select the stable lane");
+            manager.ConfirmHealthy();
+            return;
+        }
+        if (phase.StartsWith("manager-package-"))
+        {
+            RangeTransport.Fault = _ => throw new Exception("Offline bootstrap contacted a mirror");
+            try
+            {
+                bool installed = await manager.InstallBootstrapAsync(root, File.ReadAllText(Path.Combine(root, "signed.json")));
+                if (phase == "manager-package-online" && !installed && manager.Active == null) return;
+                if (phase != "manager-package-valid" || !installed || manager.Active.Files.Version != "v1")
+                    throw new Exception("Unexpected packaged decision");
+                manager.ConfirmHealthy();
+            }
+            catch (InvalidDataException) when (phase == "manager-package-invalid" && manager.Active == null) { }
+            return;
+        }
         if (phase == "manager-normal")
         {
             await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json"));
             manager.ConfirmHealthy();
             return;
+        }
+        if (phase == "manager-late-io")
+        {
+            if (!await manager.RestoreAsync()) throw new Exception("Missing healthy v1");
+            string catalog = Path.Combine(manager.Active.Files.DirectoryFor("table"), "..", ".catalog");
+            using var locked = new FileStream(catalog, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            if (await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json")) != UpdateStatus.Installed)
+                throw new Exception("Missing v2 upgrade");
+            Environment.Exit(77);
+        }
+        if (phase == "manager-temporary" || phase == "manager-reopen")
+        {
+            if (phase == "manager-temporary")
+            {
+                if (await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json")) != UpdateStatus.Installed ||
+                    !(manager.RecoveryError is IOException)) throw new Exception("Missing temporary restore failure");
+            }
+            else if (!await manager.RestoreAsync()) throw new Exception("Expected second v2 launch");
+            if (manager.Active.Files.Version != "v2") throw new Exception("Wrong launch version");
+            Environment.Exit(77);
+        }
+        if (phase == "manager-restore-kill" || phase == "manager-restore-prompt")
+        {
+            if (!await manager.RestoreAsync() || manager.Active.Files.Version != "v1")
+                throw new Exception("Expected restored v1");
+            phase = phase.Replace("restore-", "");
         }
         if (phase == "manager-kill" || phase == "manager-prompt")
         {

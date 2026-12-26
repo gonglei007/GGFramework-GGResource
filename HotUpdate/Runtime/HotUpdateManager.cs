@@ -200,6 +200,50 @@ namespace GGFramework.GGHotUpdate
             finally { busy = false; }
         }
 
+        // Explicit offline recovery from a host-supplied, read-only package tree.
+        // No HTTP request, mutable cache substitution or ordinary unsigned entry.
+        public async Task<bool> InstallBootstrapAsync(string root, string signedGrant,
+            CancellationToken token = default, UpdateOptions options = null)
+        {
+            Enter();
+            try
+            {
+                if (safety == null) throw new InvalidOperationException("Protected manager required");
+                if (safety.NeedsOnline || Active != null) return false;
+                var o = options ?? new UpdateOptions();
+                UpdateClient.CheckOptions(o);
+                if (o.AllowLegacyMd5 || string.IsNullOrEmpty(signedGrant) ||
+                    System.Text.Encoding.UTF8.GetByteCount(signedGrant) > o.MetadataBytes)
+                    throw new InvalidDataException("Invalid bootstrap settings or proof");
+                if (o.Authorize != null) updatePolicy = o.Authorize;
+                token.ThrowIfCancellationRequested();
+                var release = safety.Bootstrap(signedGrant);
+                if (!store.Accepts(release) || !Authorized(release)) return false;
+                if (await RestoreCore(token)) return false;
+                var previous = await RetainedPointer(token);
+                var next = new ReleasePointer { id = Guid.NewGuid().ToString("N") };
+                string dir = store.PathFor(next);
+                using var session = new ReleaseDownload(store.Root, null, o, token);
+                store.Begin(next);
+                try
+                {
+                    var contents = await session.PrepareBootstrap(release, Path.GetFullPath(root), dir);
+                    await Task.Run(() => store.Save(next, new ReleaseCatalog
+                        { release = release, contents = contents, proof = signedGrant }), token);
+                    await Activate(next, previous, Commit.Required, token);
+                    Report("bootstrap", release.version);
+                    return true;
+                }
+                finally
+                {
+                    if (selection.active != next && Directory.Exists(dir))
+                        try { await Task.Run(() => Directory.Delete(dir, true)); }
+                        catch (Exception error) { LastCleanupError = error; }
+                }
+            }
+            finally { busy = false; }
+        }
+
         public async Task<UpdateStatus> UpdateAsync(Uri endpoint, UpdateOptions options = null,
             CancellationToken token = default, Action<string, UpdateResult> groupReady = null)
         {
@@ -215,6 +259,7 @@ namespace GGFramework.GGHotUpdate
                 if (o.Authorize != null) updatePolicy = o.Authorize;
                 safety?.EnsureDurable();
                 if (safety == null) await RestoreCore(token);
+                else if (Active != null && safety.Suspend(Active.Files.Version)) standby = Active;
                 o.Progress?.Invoke("check", 0, 1);
                 UpdateClient.CheckOrigin(endpoint);
                 using var session = new ReleaseDownload(store.Root, endpoint, o, token);
@@ -234,7 +279,8 @@ namespace GGFramework.GGHotUpdate
                     release = JsonUtility.FromJson<ReleaseSet>(json) ?? throw new InvalidDataException("Missing release");
                 else
                 {
-                    try { release = safety.Accept(json, out eligible, o.RestoreOnStaleGrant); }
+                    ReleaseSet stable;
+                    try { release = safety.Accept(json, out eligible, out stable, o.RestoreOnStaleGrant); }
                     catch (Exception e) when (ReleaseSetStore.IsStorageError(e))
                     {
                         // A learned withdrawal could not be made durable. Do not run the old VM.
@@ -259,14 +305,15 @@ namespace GGFramework.GGHotUpdate
                         Active = null;
                         Close(revoked.Runtime);
                     }
-                    bool restoring = Active == null;
                     await RestoreCore(token);
-                    if (restoring && eligible && Active != null && safety.Suspend(Active.Files.Version))
+                    if (eligible && Active != null && safety.Suspend(Active.Files.Version))
                         standby = Active;
-                    if (!eligible)
+                    if (!eligible || (safety.Blocked(release.version) && stable != null && Active == null))
                     {
-                        Report("held", release.version, "rollout");
-                        return UpdateStatus.Declined;
+                        Report("held", release.version, eligible ? "quarantined" : "rollout");
+                        if (Active != null || stable == null) return UpdateStatus.Declined;
+                        release = stable;
+                        Report("stable", release.version, "no-local-runtime");
                     }
                     safety.Check(release.version);
                 }
@@ -275,7 +322,7 @@ namespace GGFramework.GGHotUpdate
                 if (!store.Accepts(release)) return UpdateStatus.Incompatible;
                 if (!Authorized(release)) throw new InvalidDataException("Untrusted group");
 
-                var previous = Active == null ? null : selection.active;
+                var previous = Active == null ? await RetainedPointer(token) : selection.active;
                 if (Active != null)
                 {
                     if (safety != null && !safety.Healthy(Active.Files.Version)) previous = selection.previous;
@@ -283,8 +330,10 @@ namespace GGFramework.GGHotUpdate
                     try { local = await Task.Run(() => Verify(selection.active, token), token); }
                     catch (Exception e) when (e is InvalidDataException || e is IOException)
                     {
-                        // A repair must not evict the last healthy rollback target.
-                        previous = selection.previous;
+                        // A transient second read is not evidence of corrupt content. Keep the
+                        // healthy pointer even if the VM was already running before the update.
+                        if (safety == null || e is InvalidDataException) previous = selection.previous;
+                        else Report("rollback-retained", Active.Files.Version, "temporary-read");
                     }
                     bool sameVersion = local != null && Active.Files.Version == release.version;
                     if (sameVersion && !release.groups.All(g => local.release.groups.Any(old => old.group == g.group &&
@@ -368,6 +417,31 @@ namespace GGFramework.GGHotUpdate
                 }
                 finally { busy = false; }
             }
+        }
+
+        // Resolve persisted health independently of whether a VM could be opened this time.
+        // Unknown storage failures abort replacement instead of pruning the only rescue copy.
+        private async Task<ReleasePointer> RetainedPointer(CancellationToken token)
+        {
+            if (safety == null) return null;
+            if (selection.active == null && RecoveryError != null)
+                throw new IOException("Cannot establish rollback selection", RecoveryError);
+            foreach (var pointer in new[] { selection.active, selection.previous })
+            {
+                if (pointer == null) continue;
+                try
+                {
+                    var data = await Task.Run(() => store.ReadCatalog(pointer), token);
+                    if (safety.Healthy(data.release.version))
+                    {
+                        Report("rollback-retained", data.release.version, "persisted-health");
+                        return pointer;
+                    }
+                }
+                catch (Exception error) when (error is InvalidDataException || error is FileNotFoundException ||
+                    error is DirectoryNotFoundException) { }
+            }
+            return null;
         }
 
         private ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token)

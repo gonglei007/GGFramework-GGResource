@@ -230,15 +230,23 @@ namespace GGFramework.GGHotUpdate
             }
         }
 
-        private ReleaseCatalog VerifyFiles(ReleasePointer pointer, CancellationToken token)
+        // Only used to retain an existing rollback pointer. Activation still verifies
+        // the complete installation, its grant, and all host policies.
+        internal ReleaseCatalog ReadCatalog(ReleasePointer pointer)
         {
-            string dir = PathFor(pointer);
-            string catalog = Path.Combine(dir, ".catalog");
+            string catalog = Path.Combine(PathFor(pointer), ".catalog");
             if (ContentFile.Digest(catalog) != pointer.digest)
                 throw new InvalidDataException("Damaged release catalog");
             var data = ReadJson<ReleaseCatalog>(catalog);
             if (data.release == null || !Accepts(data.release) || data.contents?.Length != data.release.groups.Length)
                 throw new InvalidDataException("Incompatible saved release");
+            return data;
+        }
+
+        private ReleaseCatalog VerifyFiles(ReleasePointer pointer, CancellationToken token)
+        {
+            string dir = PathFor(pointer);
+            var data = ReadCatalog(pointer);
             for (int i = 0; i < data.contents.Length; i++)
             {
                 var info = data.release.groups[i];

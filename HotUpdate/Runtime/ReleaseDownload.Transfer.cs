@@ -36,6 +36,7 @@ namespace GGFramework.GGHotUpdate
         private long planned, received, remaining;
         private int retries, active, switches;
         private readonly Dictionary<Uri, long> cooling = new Dictionary<Uri, long>();
+        private readonly Dictionary<Uri, (Uri file, long at)> missing = new();
         private readonly Stopwatch uptime = Stopwatch.StartNew();
         internal int MirrorSwitches => Volatile.Read(ref switches);
         private bool unknown;
@@ -138,14 +139,26 @@ namespace GGFramework.GGHotUpdate
             }
         }
 
-        private void Observe(Uri url, bool failed)
+        private void Observe(Uri url, bool failed, bool notFound = false)
         {
             lock (cooling)
             {
                 var origin = bases.Where(m => m.IsBaseOf(url)).OrderByDescending(m => m.AbsolutePath.Length).FirstOrDefault();
                 if (origin == null) return;
-                if (failed) cooling[origin] = uptime.ElapsedMilliseconds + 30000;
-                else cooling.Remove(origin);
+                long now = uptime.ElapsedMilliseconds;
+                if (notFound)
+                {
+                    // A single absent object says nothing about the rest of the replica.
+                    if (!missing.TryGetValue(origin, out var prior) || now - prior.at > 15000)
+                    {
+                        missing[origin] = (url, now);
+                        return;
+                    }
+                    if (prior.file == url) return;
+                    missing.Remove(origin);
+                }
+                if (failed) cooling[origin] = now + 30000;
+                else if (cooling.Remove(origin)) missing.Remove(origin);
             }
         }
 
@@ -228,7 +241,8 @@ namespace GGFramework.GGHotUpdate
                     if (status == 401 || status == 403)
                         throw new UnauthorizedAccessException("Authorization rejected for " + label, error);
                     bool transient = status == 0 || status == 408 || status == 429 || status >= 500;
-                    if (transient || error.DiscardPartial) Observe(urls[index], true);
+                    if (status == 404) Observe(urls[index], true, true);
+                    else if (transient || error.DiscardPartial) Observe(urls[index], true);
                     if (transient && payload && options.AdaptiveConcurrency)
                         lock (jitter)
                         {
