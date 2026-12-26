@@ -19,7 +19,7 @@
       "source": "embedded",
       "dependencies": {
         "com.gonglei.ggframework.core": "0.4.0-preview.3",
-        "com.gonglei.ggframework.ggresource.groups": "0.1.0-preview.4",
+        "com.gonglei.ggframework.ggresource.groups": "0.1.0-preview.5",
         "com.unity.modules.unitywebrequest": "1.0.0"
       }
     },

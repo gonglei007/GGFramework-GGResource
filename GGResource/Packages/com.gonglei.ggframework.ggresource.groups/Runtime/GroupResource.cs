@@ -24,12 +24,21 @@ namespace GGFramework.GGResource.Groups
         }
     }
 
-    public class GroupResource
+    /// <summary>Live diagnostics only. Reading this view does not retain the asset.</summary>
+    public interface IResourceInfo
     {
-        public string bundleName;
-        public string assetName;
-        public Object assetObject;
-        public int refCount;
+        Object Asset { get; }
+        int HoldCount { get; }
+    }
+
+    public class GroupResource : IResourceInfo
+    {
+        public readonly string bundleName;
+        public readonly string assetName;
+        public readonly Object assetObject;
+        public int refCount { get; internal set; }
+        Object IResourceInfo.Asset => assetObject;
+        int IResourceInfo.HoldCount => refCount;
         internal int HandleCount;
         internal bool Retired;
         internal bool Released;

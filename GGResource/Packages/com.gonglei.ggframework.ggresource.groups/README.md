@@ -96,3 +96,9 @@ groups.Dispose();
 [变更记录](CHANGELOG.md) · [独立宿主与 Demo 调用审查](https://github.com/gonglei007/GGFramework-GGResource/blob/main/documents/groups-lifetime.md) · [Demo 双组示例](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/resource-groups-showcase.md)
 
 Groups preview.4 兼容旧 Retain / Release，同键按持有顺序释放具体实例。没有待配对的 Retain 时仍允许移除无持有的缓存。Clear 结束本组全部持有，之后不能再用旧名称释放。新调用统一使用 AcquireAsset 返回的句柄，允许乱序和重复释放。
+
+### preview.5 迁移
+
+业务查询用 FindAsset，观察用 ListenAsset，持有用 AcquireAsset，释放该次持有用返回的句柄。诊断使用 EntryCount 或 Inspect 的实时只读 IResourceInfo。读取不延长生命周期。资源生产者通过 RegisterAsset 注册，只有组所有者调用 Clear。
+
+旧 GetTable 返回独立字典，写入副本不再更新缓存。GetTable、Find、FindBundle、Listen 在 0.1.x 保留兼容入口，最早在 0.2.0 移除。条目标识和引用计数已禁止外部写入，旧版直接读写 refCount 字段的 DLL 需要重新编译。乱序释放请使用句柄。

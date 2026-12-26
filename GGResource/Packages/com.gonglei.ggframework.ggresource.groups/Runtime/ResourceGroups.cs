@@ -234,9 +234,12 @@ namespace GGFramework.GGResource.Groups
             catch (Exception error) { Complete(error); }
         }
 
-        /// <summary>Compatibility entry point for callers that require the original mutable dictionary.</summary>
+        /// <summary>Compatibility snapshot. Changes to the copy never mutate this group.</summary>
         [Obsolete("Use FindAsset or AcquireAsset to consume resources and Put to register them.")]
-        public Dictionary<string, TEntry> GetTable(string group, TTag tag) => GetOrCreateTable(group, tag);
+        public Dictionary<string, TEntry> GetTable(string group, TTag tag) =>
+            tables.TryGetValue((group, tag), out var table)
+                ? new Dictionary<string, TEntry>(table, StringComparer.Ordinal)
+                : new Dictionary<string, TEntry>(StringComparer.Ordinal);
 
         private Dictionary<string, TEntry> GetOrCreateTable(string group, TTag tag)
         {
@@ -253,23 +256,34 @@ namespace GGFramework.GGResource.Groups
         public IDisposable ListenAsset(string group, TTag tag, string name, Action<Object> callback)
         {
             if (callback == null) throw new ArgumentNullException(nameof(callback));
-            return Listen(group, tag, name, entry => callback(entry.assetObject));
+            return Observe(group, tag, name, entry => callback(entry.assetObject));
         }
 
-        public TEntry Find(string group, TTag tag, string name) =>
+        /// <summary>Read-only diagnostics for this instance, even after replacement.</summary>
+        public IResourceInfo Inspect(string group, TTag tag, string name) => Lookup(group, tag, name);
+
+        /// <summary>For producers. Consumers should borrow or acquire by name.</summary>
+        public IResourceInfo RegisterAsset(string group, TTag tag, string bundle, string name,
+            Object asset, bool ownsAsset = true) => Put(group, tag, createEntry(bundle, name, asset), ownsAsset);
+
+        [Obsolete("Use FindAsset or Inspect. Entry access is for legacy integrations only.")]
+        public TEntry Find(string group, TTag tag, string name) => Lookup(group, tag, name);
+
+        private TEntry Lookup(string group, TTag tag, string name) =>
             tables.TryGetValue((group, tag), out var table) && table.TryGetValue(name, out var entry) ? entry : null;
 
         /// <summary>Looks up an asset without retaining it or exposing the resource entry.</summary>
-        public Object FindAsset(string group, TTag tag, string name) => Find(group, tag, name)?.assetObject;
+        public Object FindAsset(string group, TTag tag, string name) => Lookup(group, tag, name)?.assetObject;
 
         /// <summary>Subscribes once without starting a read. Cache hits invoke callback inline.
         /// Dispose cancels this wait or releases its exact entry. Clear invalidates every hold in the group.</summary>
         public IDisposable AcquireAsset(string group, TTag tag, string name, Action<Object> callback)
         {
             if (callback == null) throw new ArgumentNullException(nameof(callback));
-            return Listen(group, tag, name, entry => callback(entry.assetObject), retain: true);
+            return Observe(group, tag, name, entry => callback(entry.assetObject), retain: true);
         }
 
+        [Obsolete("Use FindAsset for a known asset or EntryCount for group diagnostics.")]
         public TEntry[] FindBundle<T>(string group, TTag tag, string bundle)
         {
             if (!tables.TryGetValue((group, tag), out var table)) return null;
@@ -301,13 +315,17 @@ namespace GGFramework.GGResource.Groups
             return entry;
         }
 
-        public IDisposable Listen(string group, TTag tag, string name, Action<TEntry> callback, bool retain = false)
+        [Obsolete("Use ListenAsset to borrow or AcquireAsset to retain.")]
+        public IDisposable Listen(string group, TTag tag, string name, Action<TEntry> callback, bool retain = false) =>
+            Observe(group, tag, name, callback, retain);
+
+        private IDisposable Observe(string group, TTag tag, string name, Action<TEntry> callback, bool retain = false)
         {
             if (disposed) throw new ObjectDisposedException(nameof(ResourceGroups<TTag, TRequest, TEntry>));
             if (callback == null) throw new ArgumentNullException(nameof(callback));
             var key = (group, tag, name);
             var waiter = new Waiter { Callback = callback, Retain = retain };
-            var entry = Find(group, tag, name);
+            var entry = Lookup(group, tag, name);
             if (entry?.assetObject != null)
             {
                 Bind(group, tag, name, entry, waiter);
@@ -359,7 +377,7 @@ namespace GGFramework.GGResource.Groups
 
         public void Retain(string group, TTag tag, string name)
         {
-            var entry = Find(group, tag, name);
+            var entry = Lookup(group, tag, name);
             if (entry == null) return;
             var key = (group, tag, name);
             if (!nameHolds.TryGetValue(key, out var held)) nameHolds[key] = held = new Queue<TEntry>();
@@ -379,7 +397,7 @@ namespace GGFramework.GGResource.Groups
             else
             {
                 // Preserve eviction of an unheld cache entry for legacy DestroyObject callers.
-                entry = Find(group, tag, name);
+                entry = Lookup(group, tag, name);
             }
             if (entry == null || entry.Released) return;
             if (entry.refCount > entry.HandleCount) entry.refCount--;

@@ -24,3 +24,5 @@ Unity 6000.3.13f1 起。宿主显式安装 Core 0.4.0-preview.3、GGResource Gro
 回收回调不得重入缓存。解码函数在返回前对中间对象负责。关闭宿主前取消读取，销毁时释放加载器。失败时检查 Error 或订阅 Failed。避免把存档、路由、图集优先级或具体游戏资源路径写入加载器。
 
 Loading 0.1.2 依赖 Groups preview.4，使用实例绑定的资源句柄。
+
+本版 0.1.3 对齐 Groups 0.1.0-preview.5。绑定仍通过 FindAsset 和 ListenAsset 借用资源，解绑不转移所有权。

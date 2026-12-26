@@ -14,6 +14,29 @@ public class GroupLifetimeTests
     private readonly Queue<(Action<Object> Emit, Action<Exception> End)> reads = new();
     private ResourceGroups groups;
 
+    [Test]
+    public void SnapshotsAndViewsCannotMutateTheLiveRegistry()
+    {
+        var asset = new TextAsset("snapshot");
+        var info = groups.RegisterAsset(Group, Tag, "bundle", Key, asset);
+        Assert.IsNull(typeof(GroupResource).GetProperty("refCount").GetSetMethod());
+        foreach (var field in typeof(GroupResource).GetFields())
+            Assert.True(field.IsInitOnly, field.Name);
+#pragma warning disable CS0618
+        var table = groups.GetTable(Group, Tag);
+        table.Clear();
+        table["foreign"] = new GroupResource("bundle", "foreign", asset);
+        Assert.AreSame(groups.Find(Group, Tag, Key), groups.Inspect(Group, Tag, Key));
+#pragma warning restore CS0618
+        Assert.AreEqual(1, groups.EntryCount(Group, Tag));
+        Assert.AreSame(asset, groups.FindAsset(Group, Tag, Key));
+        Assert.IsNull(groups.FindAsset(Group, Tag, "foreign"));
+        using (groups.AcquireAsset(Group, Tag, Key, _ => { }))
+            Assert.AreEqual(1, info.HoldCount);
+        Assert.Zero(info.HoldCount);
+        Assert.Zero(groups.EntryCount(Group, Tag));
+    }
+
     [SetUp]
     public void SetUp()
     {

@@ -202,9 +202,11 @@ public class ResourceSystem : Singleton<ResourceSystem>
     public void DoLoading() => Groups.Resume(Group);
     public string GetKeyByGroupTag(string group, Tag tag) => group + "-" + tag;
     public bool Initialized() => true;
-    [Obsolete("Use GetObject or AcquireAsset to consume resources and SetObject to register them.")]
+    [Obsolete("Snapshot only. Use FindAsset or AcquireAsset and register with SetObject.")]
     public Dictionary<string, ResourceObject> GetResourceTable(string group, Tag tag) => Groups.GetTable(group, tag);
     public void SetObject(string group, Tag tag, ResourceObject resourceObject) => Groups.Put(group, tag, resourceObject);
+    public UnityEngine.Object FindAsset(Tag tag, string name) => Groups.FindAsset(Group, tag, name);
+    [Obsolete("Use FindAsset for borrowed assets.")]
     public ResourceObject GetObject(Tag tag, string name) => Groups.Find(Group, tag, name);
 
     public IDisposable AcquireAsset(Tag tag, string name, Action<UnityEngine.Object> callback) =>

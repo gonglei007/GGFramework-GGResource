@@ -74,14 +74,17 @@ namespace GGFramework.GGResource.Tests
         }
 
         [Test]
-        public void GetResourceTable_CachesSameInstancePerGroupTag()
+        public void GetResourceTable_ReturnsIsolatedCompatibilitySnapshots()
         {
             Dictionary<string, ResourceObject> t1 = sys.GetResourceTable("all", ResourceSystem.Tag.UI);
             Dictionary<string, ResourceObject> t2 = sys.GetResourceTable("all", ResourceSystem.Tag.UI);
             Dictionary<string, ResourceObject> t3 = sys.GetResourceTable("all", ResourceSystem.Tag.Model);
 
             Assert.IsNotNull(t1);
-            Assert.AreSame(t1, t2, "同一 group-tag 应复用同一张表");
+            Assert.AreNotSame(t1, t2);
+            t1.Add("outside", null);
+            Assert.IsFalse(t2.ContainsKey("outside"));
+            Assert.IsFalse(sys.GetResourceTable("all", ResourceSystem.Tag.UI).ContainsKey("outside"));
             Assert.AreNotSame(t1, t3, "不同 tag 应是不同的表");
         }
 
