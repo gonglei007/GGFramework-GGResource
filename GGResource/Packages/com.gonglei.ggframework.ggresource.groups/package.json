@@ -1,6 +1,6 @@
 {
   "name": "com.gonglei.ggframework.ggresource.groups",
-  "version": "0.1.0-preview.3",
+  "version": "0.1.0-preview.4",
   "displayName": "GGResource Groups",
   "description": "Group-isolated Unity resource queues, caches and asset leases with an injectable backend.",
   "unity": "6000.3"

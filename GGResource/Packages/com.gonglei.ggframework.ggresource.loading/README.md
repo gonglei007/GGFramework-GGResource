@@ -22,3 +22,5 @@ Unity 6000.3.13f1 起。宿主显式安装 Core 0.4.0-preview.3、GGResource Gro
 | Core 缓存独占资源，Groups 只借用 | 内容不可见后调用 BeginGroup，低内存调用 TrimUnused | 预算约束闲置资源。可见项固定至换组，同名换组也使旧令牌失效。CancelPending 保留已固定项，Release 清空，Dispose 终止使用 |
 
 回收回调不得重入缓存。解码函数在返回前对中间对象负责。关闭宿主前取消读取，销毁时释放加载器。失败时检查 Error 或订阅 Failed。避免把存档、路由、图集优先级或具体游戏资源路径写入加载器。
+
+Loading 0.1.2 依赖 Groups preview.4，使用实例绑定的资源句柄。

@@ -51,6 +51,8 @@ namespace GGFramework.GGResource.Groups
         private readonly Dictionary<(string Group, TTag Tag), Dictionary<string, TEntry>> tables = new();
         private readonly HashSet<(string Group, TTag Tag, string Bundle)> completeBundles = new();
         private readonly Dictionary<(string Group, TTag Tag, string Name), List<Waiter>> listeners = new();
+        // Legacy name-only releases have no identity. Match them to Retain calls in FIFO order.
+        private readonly Dictionary<(string Group, TTag Tag, string Name), Queue<TEntry>> nameHolds = new();
         private readonly Dictionary<TEntry, string> retiredEntries = new();
         private readonly HashSet<Object> deferredOwned = new();
         private bool disposed;
@@ -358,13 +360,28 @@ namespace GGFramework.GGResource.Groups
         public void Retain(string group, TTag tag, string name)
         {
             var entry = Find(group, tag, name);
-            if (entry != null) entry.refCount++;
+            if (entry == null) return;
+            var key = (group, tag, name);
+            if (!nameHolds.TryGetValue(key, out var held)) nameHolds[key] = held = new Queue<TEntry>();
+            held.Enqueue(entry);
+            entry.refCount++;
         }
 
         public void Release(string group, TTag tag, string name)
         {
-            var entry = Find(group, tag, name);
-            if (entry == null) return;
+            var key = (group, tag, name);
+            TEntry entry;
+            if (nameHolds.TryGetValue(key, out var held))
+            {
+                entry = held.Dequeue();
+                if (held.Count == 0) nameHolds.Remove(key);
+            }
+            else
+            {
+                // Preserve eviction of an unheld cache entry for legacy DestroyObject callers.
+                entry = Find(group, tag, name);
+            }
+            if (entry == null || entry.Released) return;
             if (entry.refCount > entry.HandleCount) entry.refCount--;
             if (entry.refCount == 0) Release(group, tag, name, entry);
         }
@@ -422,6 +439,8 @@ namespace GGFramework.GGResource.Groups
         {
             if (group == null) return;
             Reset(group);
+            foreach (var key in nameHolds.Keys.Where(key => key.Group == group).ToArray())
+                nameHolds.Remove(key);
             completeBundles.RemoveWhere(key => key.Group == group);
             foreach (var key in listeners.Keys.Where(key => key.Group == group).ToArray())
             {

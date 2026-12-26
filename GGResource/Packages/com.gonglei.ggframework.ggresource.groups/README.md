@@ -94,3 +94,5 @@ groups.Dispose();
 从 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/tree/groups-v0.1.0-preview.1) 或 `747d8a0` 切换时只改 manifest 的 Groups 地址，等待 Unity 更新锁，确认 source 为 git 且 hash 等于标签解引用提交。原有 Listen、Retain、Release 调用可保留。回退时先撤回使用新 API 的消费代码，再成组恢复 manifest 与 packages-lock，重新打开工程检查实际版本。不要并装源码副本。
 
 [变更记录](CHANGELOG.md) · [独立宿主与 Demo 调用审查](https://github.com/gonglei007/GGFramework-GGResource/blob/main/documents/groups-lifetime.md) · [Demo 双组示例](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/resource-groups-showcase.md)
+
+Groups preview.4 兼容旧 Retain / Release，同键按持有顺序释放具体实例。没有待配对的 Retain 时仍允许移除无持有的缓存。Clear 结束本组全部持有，之后不能再用旧名称释放。新调用统一使用 AcquireAsset 返回的句柄，允许乱序和重复释放。
