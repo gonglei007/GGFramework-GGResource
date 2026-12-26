@@ -26,12 +26,22 @@ namespace GGFramework.GGHotUpdate
         private string Blob(ContentFile file) => Path.Combine(cache, file.hash.ToLowerInvariant() + ".blob");
         private string Part(string hash) => Path.Combine(cache, hash.ToLowerInvariant() + ".part");
 
+        private bool packaged;
+
+        internal Task<Installation[]> PrepareBootstrap(ReleaseSet release, string source, string target)
+        {
+            packaged = true;
+            return Prepare(release.groups, target,
+                name => Path.Combine(source, name, release.groups.Single(g => g.group == name).version),
+                _ => null, null, null);
+        }
+
         private async Task Plan(Group group)
         {
             var info = group.Info;
             if (string.IsNullOrWhiteSpace(info.version) || info.dataUrlList == null || info.dataUrlList.Length == 0)
                 throw new InvalidDataException("Missing release metadata");
-            group.Mirrors = info.dataUrlList.Select(s =>
+            group.Mirrors = packaged ? Array.Empty<Uri>() : info.dataUrlList.Select(s =>
             {
                 if (string.IsNullOrWhiteSpace(s)) throw new InvalidDataException("Empty mirror");
                 var uri = new Uri(endpoint, s.TrimEnd('/') + "/");
@@ -41,7 +51,15 @@ namespace GGFramework.GGHotUpdate
             string digest = info.manifestSha256;
             if (options.AllowLegacyMd5 && string.IsNullOrEmpty(digest)) digest = info.tablesMD5;
             if (!options.AllowLegacyMd5 && digest?.Length != 64) throw new InvalidDataException("Missing SHA-256");
-            var text = await Text(Paths(group.Mirrors, info.plistName), info.plistName, digest);
+            string text;
+            if (packaged)
+            {
+                string manifest = Path.Combine(group.Source, ContentFile.SafePath(info.plistName));
+                if (new FileInfo(manifest).Length > options.MetadataBytes || !Matches(manifest, digest, token))
+                    throw new InvalidDataException("Invalid packaged manifest");
+                text = File.ReadAllText(manifest);
+            }
+            else text = await Text(Paths(group.Mirrors, info.plistName), info.plistName, digest);
             group.Files = ContentFile.Parse(text, options.AllowLegacyMd5);
             group.Manifest = text;
             group.Size = group.Files.Sum(f => Math.Max(0, f.length));
@@ -52,6 +70,7 @@ namespace GGFramework.GGHotUpdate
                 string source = group.Source == null ? null : Path.Combine(group.Source, file.path);
                 if (source != null && ValidFile(source, file))
                     group.Local.Add(file.path, source);
+                else if (packaged) throw new InvalidDataException("Missing or damaged packaged file");
                 else if (file.hash.Length == 64 && ValidFile(Blob(file), file))
                 {
                     group.Local.Add(file.path, Blob(file));

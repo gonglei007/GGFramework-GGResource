@@ -45,30 +45,33 @@ def verify(url, expected, require_range=False):
     if grant['expiresUtc'] <= time.time():
         raise ValueError('Expired grant')
     results = []
-    for group in grant['release']['groups']:
-        if not group['dataUrlList']:
-            raise ValueError('Missing mirror')
-        for index, mirror in enumerate(group['dataUrlList']):
-            root = urljoin(url, mirror.rstrip('/') + '/')
-            _, manifest = read(urljoin(root, group['plistName']), LIMIT)
-            if hashlib.sha256(manifest).hexdigest() != group['manifestSha256']:
-                raise ValueError('Manifest mismatch for ' + group['group'])
-            files = [line.split('|') for line in manifest.decode('utf-8').splitlines()]
-            name, sha, length = min(files, key=lambda row: int(row[2]))
-            length = int(length)
-            if not 0 < length <= LIMIT:
-                raise ValueError('Provide a small canary file in each group')
-            sample = urljoin(root, quote(name))
-            _, data = read(sample, length)
-            if len(data) != length or hashlib.sha256(data).hexdigest() != sha:
-                raise ValueError('Canary mismatch for ' + group['group'])
-            offset = length // 2
-            status, tail = read(sample, length, offset)
-            if tail != (data[offset:] if status == 206 else data):
-                raise ValueError('Range response differs from full canary')
-            if require_range and status != 206:
-                raise ValueError('Range not supported')
-            results.append(dict(group=group['group'], mirror=index, status=status, bytes=length))
+    for lane in ('release', 'stable'):
+        if lane not in grant:
+            continue
+        for group in grant[lane]['groups']:
+            if not group['dataUrlList']:
+                raise ValueError('Missing mirror')
+            for index, mirror in enumerate(group['dataUrlList']):
+                root = urljoin(url, mirror.rstrip('/') + '/')
+                _, manifest = read(urljoin(root, group['plistName']), LIMIT)
+                if hashlib.sha256(manifest).hexdigest() != group['manifestSha256']:
+                    raise ValueError('Manifest mismatch for ' + group['group'])
+                files = [line.split('|') for line in manifest.decode('utf-8').splitlines()]
+                name, sha, length = min(files, key=lambda row: int(row[2]))
+                length = int(length)
+                if not 0 < length <= LIMIT:
+                    raise ValueError('Provide a small canary file in each group')
+                sample = urljoin(root, quote(name))
+                _, data = read(sample, length)
+                if len(data) != length or hashlib.sha256(data).hexdigest() != sha:
+                    raise ValueError('Canary mismatch for ' + group['group'])
+                offset = length // 2
+                status, tail = read(sample, length, offset)
+                if tail != (data[offset:] if status == 206 else data):
+                    raise ValueError('Range response differs from full canary')
+                if require_range and status != 206:
+                    raise ValueError('Range not supported')
+                results.append(dict(lane=lane, group=group['group'], mirror=index, status=status, bytes=length))
     if not results:
         raise ValueError('No mirrors checked')
     return dict(version=grant['release']['version'], sequence=grant['sequence'], checks=results)

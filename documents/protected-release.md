@@ -1,6 +1,48 @@
 # 受保护热更新接入与值班手册
 
-当前预发布版为 GGHotUpdate 和 GGHotUpdate.Editor 0.1.0-preview.8。传输层仍是 Transport 0.1.0-preview.6。示例面向配置表、AssetBundle 和 Lua 组成的完整版本集。
+当前预发布版为 GGHotUpdate 和 GGHotUpdate.Editor 0.1.0-preview.9。传输层仍是 Transport 0.1.0-preview.6。示例面向配置表、AssetBundle 和 Lua 组成的完整版本集。
+
+## preview.9 稳定版分流与上线验收
+
+### 灰度与新安装
+
+发布工具在 `rollout` 为 0–99 时要求 `--stable-version`。签名中的 `release` 为本轮候选版本集，`stable` 为稳定版本集。两者需有不同 ID，均须通过目标客户端、分组、清单、文件和撤回检查。它们共享渠道、平台、授权序号、有效期及撤回集合。全量发布可省略 stable。客户端仍接受只有 release 的旧授权，未命中时只能保留本地内容或通过宿主选择受信任的包内基线。
+
+| 场景 | 决策 |
+| --- | --- |
+| 命中灰度，候选可用 | 安装候选。0% 永远不命中，100% 包括未分桶用户 |
+| 未命中且已有可恢复内容 | 返回 Declined，维持原版本，不强制降级 |
+| 未命中且没有可恢复内容 | 安装签名中的稳定版本，报告 stable。再次离线加载会对照相同签名的 stable 描述复验 |
+| 候选已在本机隔离，当前无运行时 | 若授权含稳定版则尝试稳定版，仍须通过本机禁用检查 |
+| 已撤回或签名不可信 | 不得通过包内副本或普通入口恢复被禁用的内容。缺少可信版本时进入修复页 |
+
+先部署支持双版本的客户端，再对同一客户端兼容范围开放灰度。不要依赖旧客户端读取 stable。业务按安装实例保存 0–99 的稳定分桶。分桶不承担账号权限判定。
+
+### 发布窗口
+
+1. 上传前校验本地内容、上次授权和有效期。正常发布在不可变内容上传并回读后签名。同序号幂等重试会先复算签名来检查一致性。
+2. `--min-validity-seconds` 默认为 300，必须为正。按最慢一次源站写入、回读、CDN 传播与时钟误差预留足够余量。工具在签发前后、写入检查点前、切换公开入口前和发布结束时检查剩余时间。仅检查时间无法消除请求在途时的延迟。
+3. 检查点已提交而公开入口未切换时，旧入口仍在服务。查明最后签发的授权摘要，使用 `--recover-sha256` 和更高序号重发有效授权，保留全部撤回项。不可变授权已落盘但尚未写入检查点时也应使用新序号。
+4. 正式变更追加 `--apply --edge-url "$EDGE/release-sets/protected.json" --require-range`。可重复传入各边缘地址。边缘检查按签名信封摘要复核两套清单、各镜像抽检文件和 206 响应。入口切换后的检查失败必须停止放量，检查实际线上状态。该步骤不会自动撤销已提交的指针。未传边缘参数时只做源站回读。
+
+### 包内基线和回滚
+
+保存发布时签发的 **全量** 信封，目录为 `<root>/<group>/<version>/<plistName>` 及清单内的相对文件。使用与客户端相同的签名范围、兼容性和最低序号。Android 先将 APK 内文件解包到独立目录，再把该目录作为参数。包内源应与热更新安装根目录分离。
+
+```csharp
+if (allowFallback && manager.Active == null && manager.PersistenceError == null)
+    await manager.InstallBootstrapAsync(packagedRoot, signedGrant, token, options);
+```
+
+仅在宿主允许的离线场景调用。方法返回 true 表示新安装，若已恢复本地版本则返回 false，调用者应检查 Active。包内模式不从网络或下载缓存补齐缺件。授权不可过期，不得绕过撤回、隔离或强制在线要求。以前已验签的低序号全量基线可作为离线救援，但不降低序号下限。新基线仍受应用内置 minimumSequence 约束。首次业务就绪仍须 ConfirmHealthy。
+
+安全日志的 healthy / priorHealthy 标识与已提交选择记录共同确定回滚目标。即使工厂暂时无法加载旧版本，也会核对已提交目录的目录清单摘要和版本标识，保留符合健康记录的指针。恢复时重新验证文件、签名、兼容性和宿主策略。无法可靠读取指针时中止替换。不要扫描目录选择未提交的版本。若撤回日志路径持续不可读，保持拒绝启动，修复存储后重读有效日志。无法恢复日志时进入受控修复流程，禁止通过删除撤回记录恢复服务。
+
+### 验收与监控
+
+- 同一版本至少覆盖空安装未命中、0% 暂停、命中、稳定版离线重开、包内基线撤回、临时 I/O 后连续两次候选异常退出、先恢复再下载期间退出。
+- 候选工厂在隔离环境验证配置和 Bundle，再执行无副作用 Lua 规则。不得触发实际发奖、网络写入或存档。大厅首次就绪后再确认健康。
+- 上报 stable、bootstrap、held、standby、factory-failed、quarantined 与 transfer。分别统计安装来源、镜像切换、基础重试、修复页到达率和授权剩余时间。跨边缘摘要不一致、回滚目标丢失或剩余有效期低于阈值时停止放量。
 
 ## preview.8 上线与故障恢复
 
@@ -74,13 +116,13 @@
 
 ## 发布、暂停与回退
 
-在 GGResource 根目录执行。示例变量由发布作业提供，expires 是未来的 Unix 秒。Windows 可通过 --openssl 指定 Git for Windows 的 usr/bin/openssl.exe。上传凭据从 GG_RELEASE_TOKEN 读取。
+在 GGResource 根目录执行。示例变量由发布作业提供，expires 是未来的 Unix 秒。Windows 可通过 --openssl 指定 Git for Windows 的 mingw64/bin/openssl.exe。上传凭据从 GG_RELEASE_TOKEN 读取。
 
 ```sh
 python Tools/HotUpdate/publish.py "$OUTPUT" release-sets "$SET_ID" "$ORIGIN" \
   --sign-key "$PRIVATE_KEY_PATH" --key-id qa-2026 --channel qa --platform Android \
   --client 1.2.3 --require-group table --require-group bundle --require-group asset \
-  --sequence "$SEQUENCE" --expires "$EXPIRES" --rollout 10
+  --sequence "$SEQUENCE" --expires "$EXPIRES" --rollout 10 --stable-version "$STABLE_ID" --min-validity-seconds 300
 ```
 
 默认仅本地验证并打印签名入口的 SHA-256，不检查源站历史。首次初始化或旧环境迁移请先按上方发布作业表选择模式。执行正式变更时在相同参数后加 `--apply`。发布器校验所有文件，上传不可变分组和版本集，保存 release-sets/grants/序号.json 及签名检查点，最后使用强 ETag 条件写入 protected.json 并回读。源站需要支持 GET、PUT、If-Match、If-None-Match。相同序号只有完全相同的授权可以重试。不要用同一个版本 ID 表示不同的内容。
@@ -88,7 +130,7 @@ python Tools/HotUpdate/publish.py "$OUTPUT" release-sets "$SET_ID" "$ORIGIN" \
 | 操作 | 选择的内容 | 授权要求 |
 | --- | --- | --- |
 | 放量 | 同一版本集 | 提高序号并设置新的 rollout，0 至 100 |
-| 暂停新增安装 | 当前版本集 | 新序号，rollout 设 0。已激活的健康内容可以继续使用 |
+| 暂停新增安装 | 当前版本集 | 新序号，rollout 设 0 并指定稳定版本。已激活的健康内容可以继续使用 |
 | 普通回滚 | 之前的健康版本集 | 新序号重新签发，允许以后切回 |
 | 紧急撤回 | 确认可用的安全版本集 | 新序号，rollout 设 100，追加 `--revoke bad-v2`，重复传入全部历史撤回 ID |
 

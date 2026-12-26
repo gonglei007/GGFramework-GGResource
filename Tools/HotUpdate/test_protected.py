@@ -49,6 +49,12 @@ class ProtectedTests(unittest.TestCase):
         out.mkdir(exist_ok=True)
         (out / 's1.json').write_text(json.dumps(dict(version='s1', groups=groups)))
 
+    def make_stable(self):
+        directory = self.root / "release-sets"
+        item = json.loads((directory / "s1.json").read_bytes())
+        item["version"] = "stable"
+        (directory / "stable.json").write_text(json.dumps(item))
+
     def test_pointer_names_are_never_immutable_versions(self):
         for name in ("protected", "PrOtEcTeD", "current"):
             path = self.root / "release-sets"
@@ -81,7 +87,8 @@ class ProtectedTests(unittest.TestCase):
         self.assertIsNotNone(openssl, 'Install OpenSSL or add Git for Windows usr/bin to PATH')
         key = self.root.parent / 'private.pem'
         subprocess.run([openssl, 'genrsa', '-out', str(key), '2048'], check=True, capture_output=True)
-        options = dict(clients=['1.2.3'], groups=self.groups, key=key, key_id='qa', channel='internal',
+        self.make_stable()
+        options = dict(stable_version='stable', clients=['1.2.3'], groups=self.groups, key=key, key_id='qa', channel='internal',
                        platform='demo', sequence=3, expires=int(time.time()) + 600,
                        revoked=['s0'], rollout=10, openssl=openssl)
 
@@ -98,7 +105,7 @@ class ProtectedTests(unittest.TestCase):
         self.assertTrue(all(not k.endswith('current.json') for k in Handler.writes))
         self.assertEqual(json.loads(base64.b64decode(json.loads(signed)['payload']))['revoked'], ['s0'])
         expected = hashlib.sha256(signed).hexdigest()
-        self.assertEqual([r['status'] for r in verify(self.url, expected)['checks']], [200] * 3)
+        self.assertEqual([r['status'] for r in verify(self.url, expected)['checks']], [200] * 6)
         with self.assertRaisesRegex(ValueError, 'Range not supported'):
             verify(self.url, expected, require_range=True)
         with self.assertRaisesRegex(ValueError, 'Stale'):
@@ -118,6 +125,62 @@ class ProtectedTests(unittest.TestCase):
         self.assertEqual(Handler.files[self.pointer], signed)
         Handler.fail = None
         self.assertEqual(send(sequence=4, rollout=0), Handler.files[self.pointer])
+
+    def test_expiry_during_upload_never_switches_pointer(self):
+        from unittest.mock import patch
+        openssl = shutil.which("openssl")
+        key = self.root.parent / "key.pem"
+        subprocess.run([openssl, "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
+        now = int(time.time())
+        options = dict(clients=["1.2.3"], groups=self.groups, key=key, key_id="qa", channel="internal",
+                       platform="demo", expires=now+3600, revoked=[], rollout=100, openssl=openssl)
+        old = publish_protected(self.root, "s1", self.origin, sequence=1, initialize=True, **options)
+        self.make_stable()
+        real = self.origin.upload
+        for seq, stop in [(2, "release-sets/grants/2.json"), (3, "release-sets/.history/latest.json")]:
+            with self.subTest(stop=stop), patch("publish.time") as clock:
+                clock.time.return_value = now
+
+                def delay(name, *args):
+                    real(name, *args)
+                    if name == stop:
+                        clock.time.return_value = now + 3599
+
+                self.origin.upload = delay
+                with self.assertRaisesRegex(ValueError, "Insufficient grant lifetime"):
+                    publish_protected(self.root, "s1", self.origin, sequence=seq, **options)
+                self.assertEqual(Handler.files[self.pointer], old)
+                if seq == 2:
+                    self.assertEqual(Handler.files["/content/release-sets/.history/latest.json"], old)
+        self.origin.upload = real
+        with self.assertRaisesRegex(ValueError, "divergent"):
+            publish_protected(self.root, "s1", self.origin, sequence=4, **options)
+        head = Handler.files["/content/release-sets/.history/latest.json"]
+        publish_protected(self.root, "s1", self.origin, sequence=4,
+                          recover_sha256=hashlib.sha256(head).hexdigest(), **options)
+
+    def test_stable_required_and_both_lanes_checked(self):
+        openssl = shutil.which("openssl")
+        key = self.root.parent / "key.pem"
+        subprocess.run([openssl, "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
+        self.make_stable()
+        options = dict(clients=["1.2.3"], groups=self.groups, key=key, key_id="qa", channel="internal",
+                       platform="demo", sequence=1, expires=int(time.time())+3600,
+                       revoked=[], rollout=10, openssl=openssl, initialize=True)
+
+        def send(**changes):
+            return publish_protected(self.root, "s1", self.origin, **{**options, **changes})
+
+        for changes in ({}, {"rollout": 0}, {"stable_version": "s1"},
+                        {"stable_version": "stable", "revoked": ["stable"]},
+                        {"stable_version": "stable", "min_validity_seconds": 4000}):
+            with self.assertRaises(ValueError):
+                send(**changes)
+        self.assertEqual(Handler.writes, [])
+        signed = send(stable_version="stable", rollout=0, edge_urls=[self.url])
+        grant = json.loads(base64.b64decode(json.loads(signed)["payload"]))
+        self.assertEqual(grant["stable"]["version"], "stable")
+        self.assertEqual(grant["rollout"], 0)
 
     def test_history_cas_recovery_and_trust(self):
         openssl = shutil.which("openssl")

@@ -45,7 +45,7 @@ def build(folder):
                    cwd=folder, check=True, timeout=120)
 
 
-def run(folder, count, concurrency, short):
+def run(folder, count, concurrency, short, failure=503):
     objects = {}
     manifest = []
     for i in range(count):
@@ -71,7 +71,7 @@ def run(folder, count, concurrency, short):
             with lock:
                 counts[self.path.split("/")[1]] += 1
             data = objects.get(self.path)
-            self.send_response(200 if data else 503)
+            self.send_response(200 if data else failure)
             self.send_header("Content-Length", str(len(data or b"")))
             if short:
                 self.send_header("Connection", "close")
@@ -100,8 +100,9 @@ if __name__ == "__main__":
     parser.add_argument("--files", type=int, default=1000)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--short", action="store_true")
+    parser.add_argument("--status", type=int, choices=[404, 503], default=503)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         build(root)
-        run(root, args.files, args.concurrency, args.short)
+        run(root, args.files, args.concurrency, args.short, args.status)

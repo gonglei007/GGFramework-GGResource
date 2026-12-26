@@ -2,11 +2,24 @@
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 
+## preview.9 预发布版
+
+GGHotUpdate 和 GGHotUpdate.Editor 同步至 `0.1.0-preview.9`。请按[安装示例](#upm-安装与版本兼容)同时引用两个 Git 标签。开发时在相邻 Demo 目录运行 `python tools/pack-hot-update.py --use-local-hot-update` 即可同时生成归档并修改清单及锁文件。
+
+[生产保护手册](protected-release.md#preview9-稳定版分流与上线验收)包含双版本授权、最低剩余有效期、包内文件布局、边缘复核与故障矩阵。接入时先更新客户端再启用稳定版分流，旧客户端无法识别新安装所需的稳定版。
+
+| 场景 | 行为 |
+| --- | --- |
+| 冷启动暂时无法创建旧运行时 | 在已提交指针中按持久化健康记录保留回滚目标。恢复时仍全量验证 |
+| 先 RestoreAsync 再 UpdateAsync | 首次在线请求之前暂停当前待确认版本的启动计数，结束时若仍交还同一实例则重新登记 |
+| 相同镜像根路径内出现两个不同的 404 | 15 秒窗口内触发 30 秒降级。首次缺件立即切换到其他镜像。窗口按下载会话独立计算 |
+| 版本文件可加载但 Lua 规则不能执行 | 在 prepare 返回前对隔离 VM 运行无副作用的业务检查。抛出 InvalidDataException 时保留旧选择 |
+
 ## preview.8 预发布版
 
 运行时和编辑器包同步至 `0.1.0-preview.8`。请按[安装示例](#upm-安装与版本兼容)同时引用两个 Git 标签。发布历史升级、启用联网限制及故障处置见[生产保护手册](protected-release.md#preview8-上线与故障恢复)。
 
-每次下载会话独立跟踪镜像根地址。遇到超时、408、429、5xx 或需要丢弃残片的校验错误，将该镜像的优先级降低 30 秒。健康镜像优先，所有备选仍然失败时可回试降级节点。冷却结束后优先路由可再次探测。普通 404 仅对当前对象换源，401 和 403 立即中止。相同散文件摘要仍合并为一个任务。基础请求重试使用 `RetryBudget`，换源单独使用 `MirrorSwitchBudget`，默认分别为 16 和 32。两个预算和会话截止时间共同限制请求，进度和 transfer 事件分别提供 Retries 与 MirrorSwitches。
+每次下载会话独立跟踪镜像根地址。遇到超时、408、429、5xx 或需要丢弃残片的校验错误，将该镜像的优先级降低 30 秒。健康镜像优先，所有备选仍然失败时可回试降级节点。冷却结束后优先路由可再次探测。preview.8 的 404 仅对当前对象换源，preview.9 会对短时间内多个不同路径的缺件降级，401 和 403 立即中止。相同散文件摘要仍合并为一个任务。基础请求重试使用 `RetryBudget`，换源单独使用 `MirrorSwitchBudget`，默认分别为 16 和 32。两个预算和会话截止时间共同限制请求，进度和 transfer 事件分别提供 Retries 与 MirrorSwitches。
 
 ### 双镜像验收
 
@@ -14,10 +27,11 @@
 
 ```sh
 python -B Tools/HotUpdate/verify_mirrors.py --files 1000
+python -B Tools/HotUpdate/verify_mirrors.py --files 1000 --status 404
 python -B Tools/HotUpdate/verify_mirrors.py --files 1000 --short --concurrency 2
 ```
 
-第一项默认并发 4 并复用连接。第二项显式返回 Connection: close。主源始终 503，期望安装完成，默认会话换源次数不超过 32。理想情况下仅首个清单换源一次。若备用源本身也反复断流，两个全局预算仍可能耗尽，客户端会保留旧版。发布前应分别测试真实 CDN 的连接复用、关闭和网络中断。首次本机 HTTP/1.0 隐式断开试验曾在数百个文件后耗尽预算，不能将 HTTP/1.1 通过结果外推到所有代理或设备。
+前两项默认并发 4 并复用连接，分别模拟持续 503 和持续 404。第三项显式关闭连接并持续返回 503。期望安装完成，默认会话换源次数不超过 32。理想情况下仅首个清单换源一次。若备用源本身也反复断流，两个全局预算仍可能耗尽，客户端会保留旧版。发布前应分别测试真实 CDN 的连接复用、关闭和网络中断。首次本机 HTTP/1.0 隐式断开试验曾在数百个文件后耗尽预算，不能将 HTTP/1.1 通过结果外推到所有代理或设备。
 
 ## preview.7 启动恢复与撤回
 
@@ -213,9 +227,9 @@ var current = manager.Active;
 
 配套 [Transport 0.1.0-preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)。Demo 通过 UPM Git 标签直接引用运行时、编辑器包和 Transport 的发布版本。
 
-已发布的 Unity 6000.7 安装示例使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.8` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
+已发布的 Unity 6000.7 安装示例使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.9` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
 
-[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.8) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.8)
+[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.9) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.9)
 
 将下面的依赖合入项目 `Packages/manifest.json`，保留其余包。只使用 GGLua 时可单独安装。GGHotUpdate.Editor 需要 GGHotUpdate，后者需要显式提供 Transport 和 Versioning 的 Git 来源。可对照 [Demo 清单](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/manifest.json) 与 [依赖锁](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/packages-lock.json)。
 
@@ -224,9 +238,9 @@ var current = manager.Active;
   "dependencies": {
     "com.gonglei.ggframework.ggresource.versioning": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#fb82f48dd87934ad800cc98716f3bf1b920df46a",
     "com.gonglei.ggframework.ggnetwork.transport": "https://github.com/gonglei007/GGFramework-GGNetwork.git?path=/Transport#transport-v0.1.0-preview.6",
-    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.8",
+    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.9",
     "com.gonglei.ggframework.gglua": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/Lua#lua-v0.1.0-preview.1",
-    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.8"
+    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.9"
   }
 }
 ```

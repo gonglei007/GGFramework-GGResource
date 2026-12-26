@@ -155,7 +155,7 @@ def validate_targets(release, clients=(), groups=()):
             raise ValueError("Unsupported target client: " + client)
 
 
-def sign_set(release, *, key, key_id, channel, platform, sequence, expires, revoked, rollout, openssl):
+def grant_data(release, *, key_id, channel, platform, sequence, expires, revoked, rollout, stable=None, **_):
     if not 0 < sequence < 2**63 or not time.time() < expires < 2**63 or not 0 <= rollout <= 100:
         raise ValueError("Invalid grant limits")
     if release["version"] in revoked or len(set(revoked)) != len(revoked):
@@ -165,7 +165,15 @@ def sign_set(release, *, key, key_id, channel, platform, sequence, expires, revo
             raise ValueError("Invalid grant identifier")
     grant = dict(keyId=key_id, channel=channel, platform=platform, sequence=sequence,
                  expiresUtc=expires, revoked=sorted(revoked), rollout=rollout, release=release)
-    data = json.dumps(grant, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+    if stable is not None:
+        if stable["version"] == release["version"] or stable["version"] in revoked:
+            raise ValueError("Stable version must be distinct and not withdrawn")
+        grant["stable"] = stable
+    return json.dumps(grant, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+
+
+def sign_set(release, *, key, key_id, openssl, **options):
+    data = grant_data(release, key_id=key_id, **options)
     # Keep signing material outside the artifact tree. OpenSSL signs bytes, never a re-serialized runtime object.
     def run(*args, body=None):
         return subprocess.run([openssl, *args], input=body, stdout=subprocess.PIPE, check=True).stdout
@@ -206,7 +214,8 @@ def verified_prior(raw, options, previous_public_key):
 
 
 def publish_protected(root, version, origin, *, clients, groups, initialize=False,
-                      recover_sha256=None, previous_public_key=None, **options):
+                      recover_sha256=None, previous_public_key=None, stable_version=None,
+                      min_validity_seconds=300, edge_urls=(), require_range=False, **options):
     if not clients or not groups:
         raise ValueError("Protected publication requires target clients and exact groups")
     objects, selected = plan(root, "release-sets", version)
@@ -218,19 +227,57 @@ def publish_protected(root, version, origin, *, clients, groups, initialize=Fals
     validate_targets(release, clients, groups)
     if Path(options["key"]).resolve().is_relative_to(Path(root).resolve()):
         raise ValueError("Signing key must be outside release root")
-    signed = sign_set(release, **options)
-    if len(signed) > 8 * 1024 * 1024:
-        raise ValueError("Signed pointer exceeds the default client metadata limit")
+    if options["rollout"] < 100 and not stable_version:
+        raise ValueError("Partial or paused rollout requires --stable-version")
+    if stable_version:
+        stable_objects, stable_key = plan(root, "release-sets", stable_version)
+        stable_path, expected_stable = stable_objects[stable_key]
+        stable_raw = stable_path.read_bytes()
+        if hashlib.sha256(stable_raw).hexdigest() != expected_stable:
+            raise ValueError("Stable release changed")
+        options["stable"] = json.loads(stable_raw)
+        validate_targets(options["stable"], clients, groups)
+        for name, item in stable_objects.items():
+            if name in objects and item[1] != objects[name][1]:
+                raise ValueError("Conflicting stable object: " + name)
+            objects[name] = item
+    if min_validity_seconds < 1:
+        raise ValueError("Expected a positive minimum validity")
+    if require_range and not edge_urls:
+        raise ValueError("Specify --edge-url with --require-range")
+
+    def check_time():
+        if options["expires"] - time.time() < min_validity_seconds:
+            raise ValueError("Insufficient grant lifetime remaining")
+
+    # Validate metadata and expiration before PUT. Sign only after the immutable
+    # content has been read back. Same-sequence retries must match byte for byte.
+    grant_data(release, **options)
+    check_time()
     with tempfile.TemporaryDirectory() as directory:
         signed_path = Path(directory) / "grant.json"
-        signed_path.write_bytes(signed)
         selected = f"release-sets/grants/{options['sequence']}.json"
-        objects[selected] = signed_path, hashlib.sha256(signed).hexdigest()
+
+        def issue():
+            check_time()
+            signed = sign_set(release, **options)
+            if len(signed) > 8 * 1024 * 1024:
+                raise ValueError("Signed pointer exceeds the default client metadata limit")
+            check_time()
+            signed_path.write_bytes(signed)
+            return signed_path, hashlib.sha256(signed).hexdigest()
+
         if origin is None:
-            return signed
+            return issue()[0].read_bytes()
         # Keep legacy pointers separate. Both endpoints live beside the same relative group URLs.
         upload_plan(objects, selected, "release-sets/protected.json", origin, options,
-                    initialize, recover_sha256, previous_public_key)
+                    initialize, recover_sha256, previous_public_key, issue, check_time)
+        signed = signed_path.read_bytes()
+        if edge_urls:
+            from check_edge import verify
+            for url in edge_urls:
+                verify(url, hashlib.sha256(signed).hexdigest(), require_range=require_range)
+        check_time()
         return signed
 
 
@@ -280,7 +327,7 @@ def condition(status, tag):
 
 
 def upload_plan(objects, selected, current, origin, protection=None, initialize=False,
-                recover_sha256=None, previous_public_key=None):
+                recover_sha256=None, previous_public_key=None, issue=None, check_time=None):
     status, tag, previous = origin.request("GET", current)
     switch = condition(status, tag)
     if protection is not None:
@@ -312,20 +359,29 @@ def upload_plan(objects, selected, current, origin, protection=None, initialize=
                 if not set(prior["revoked"]).issubset(protection["revoked"]):
                     raise ValueError("Withdrawal list must include previously revoked versions")
                 sequence = protection["sequence"]
-                if prior["sequence"] > sequence or prior["sequence"] == sequence and digest_value != objects[selected][1]:
+                if prior["sequence"] > sequence or (prior["sequence"] == sequence and digest_value != issue()[1]):
                     raise ValueError("Sequence must advance, including on rollback")
-    for key, (path, sha) in objects.items():
+    def ensure_object(key, path, sha):
         code, _, actual = origin.request("GET", key)
         if code == 404:
             origin.upload(key, path, sha, {"If-None-Match": "*"})
         elif code != 200 or actual != sha:
             raise RuntimeError("Immutable object conflict: " + key)
-    path, sha = objects[selected]
+    for key, (path, sha) in objects.items():
+        ensure_object(key, path, sha)
+    if protection is not None:
+        path, sha = issue()
+        ensure_object(selected, path, sha)
+    else:
+        path, sha = objects[selected]
     # CAS the signed checkpoint before advancing the public pointer. A stopped
     # writer leaves a detectable divergence, never an unrecorded public decision.
     if protection is not None and ("If-None-Match" in checkpoint or head != sha):
+        check_time()
         origin.upload(STATE, path, sha, checkpoint)
     if status != 200 or previous != sha:
+        if protection is not None:
+            check_time()
         origin.upload(current, path, sha, switch)
 
 
@@ -339,6 +395,10 @@ if __name__ == "__main__":
     mode.add_argument("--initialize", action="store_true")
     mode.add_argument("--recover-sha256")
     parser.add_argument("--previous-public-key", type=Path)
+    parser.add_argument("--stable-version")
+    parser.add_argument("--min-validity-seconds", type=int)
+    parser.add_argument("--edge-url", action="append", default=[])
+    parser.add_argument("--require-range", action="store_true")
     parser.add_argument("--openssl", default="openssl")
     for field in ("key-id", "channel", "platform"):
         parser.add_argument("--" + field)
@@ -347,13 +407,17 @@ if __name__ == "__main__":
     for field in ("client", "require-group", "revoke"):
         parser.add_argument("--" + field, action="append", default=[])
     args = parser.parse_args()
+    if (args.edge_url or args.require_range) and not args.apply:
+        parser.error("Edge verification requires --apply")
     protected = [args.sign_key, args.key_id, args.channel, args.platform, args.sequence, args.expires, args.rollout]
-    if any(v is not None for v in protected) or args.client or args.require_group or args.revoke or args.initialize or args.recover_sha256 or args.previous_public_key:
+    if any(v is not None for v in protected + [args.stable_version, args.min_validity_seconds]) or args.edge_url or args.require_range or args.client or args.require_group or args.revoke or args.initialize or args.recover_sha256 or args.previous_public_key:
         if args.group != "release-sets" or any(v is None for v in protected):
             parser.error("Specify all signing options for release-sets, including --rollout")
         signed = publish_protected(args.root, args.version,
             Origin(args.origin, os.getenv("GG_RELEASE_TOKEN")) if args.apply else None,
             clients=args.client, groups=args.require_group, initialize=args.initialize,
+            stable_version=args.stable_version, edge_urls=args.edge_url, require_range=args.require_range,
+            min_validity_seconds=300 if args.min_validity_seconds is None else args.min_validity_seconds,
             recover_sha256=args.recover_sha256, previous_public_key=args.previous_public_key, key=args.sign_key, key_id=args.key_id,
             channel=args.channel, platform=args.platform, sequence=args.sequence, expires=args.expires,
             revoked=args.revoke, rollout=args.rollout, openssl=args.openssl)

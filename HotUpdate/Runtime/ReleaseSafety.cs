@@ -40,6 +40,8 @@ namespace GGFramework.GGHotUpdate
         public int rollout;
         public string[] revoked;
         public ReleaseSet release;
+        // Optional for pre-preview.9 grants. Both lanes share one signed sequence and revocation set.
+        public ReleaseSet stable;
     }
 
     public sealed class ReleaseEvent
@@ -351,6 +353,13 @@ namespace GGFramework.GGHotUpdate
                 foreach (var id in grant.revoked) ReleaseSet.Identifier(id);
                 if (grant.revoked.Contains(grant.release.version))
                     throw new InvalidDataException("Cannot select a withdrawn release");
+                if (!string.IsNullOrEmpty(grant.stable?.version))
+                {
+                    grant.stable.Validate();
+                    if (grant.stable.version == grant.release.version || grant.revoked.Contains(grant.stable.version))
+                        throw new InvalidDataException("Invalid stable release");
+                }
+                else grant.stable = null;
                 fingerprint = Digest(data);
                 return grant;
             }
@@ -360,8 +369,12 @@ namespace GGFramework.GGHotUpdate
             }
         }
 
-        internal ReleaseSet Accept(string proof, out bool eligible, bool distinguishStale = false)
+        internal ReleaseSet Accept(string proof, out bool eligible, bool distinguishStale = false) =>
+            Accept(proof, out eligible, out _, distinguishStale);
+
+        internal ReleaseSet Accept(string proof, out bool eligible, out ReleaseSet stable, bool distinguishStale)
         {
+            stable = null;
             EnsureDurable();
             var grant = Verify(proof, out var fingerprint);
             if (distinguishStale && grant.sequence < state.sequence)
@@ -386,24 +399,49 @@ namespace GGFramework.GGHotUpdate
                 }
                 foreach (var id in added) report("withdrawn", id, null);
             }
+            stable = grant.stable;
             authorized = true;
             eligible = grant.rollout == 100 || policy.bucket >= 0 && policy.bucket < grant.rollout;
             return grant.release;
         }
 
+        // A bundled full rollout can bootstrap an empty installation. A historical
+        // proof never lowers the journal floor or satisfies a live authorization requirement.
+        internal ReleaseSet Bootstrap(string proof)
+        {
+            EnsureDurable();
+            if (NeedsOnline) throw new UnauthorizedAccessException("Online authorization required");
+            var grant = Verify(proof, out var fingerprint);
+            if (grant.rollout != 100 || grant.sequence == state.sequence && state.fingerprint != fingerprint)
+                throw new InvalidDataException("Expected a trusted full bootstrap grant");
+            if (grant.sequence > state.sequence)
+            {
+                if (policy.requireOnline) throw new InvalidDataException("Bootstrap newer than online decision");
+                Accept(proof, out _);
+            }
+            Check(grant.release.version);
+            return grant.release;
+        }
+
         // An older authenticated catalog is a valid offline rollback unless explicitly revoked.
+        private static bool Matches(ReleaseGrant grant, ReleaseSet saved)
+        {
+            var selected = grant.stable?.version == saved.version ? grant.stable : grant.release;
+            return JsonUtility.ToJson(selected) == JsonUtility.ToJson(saved);
+        }
+
         internal void VerifySaved(ReleaseCatalog catalog)
         {
             var grant = Verify(catalog.proof, out var fingerprint);
             if (grant.sequence > state.sequence || grant.sequence == state.sequence && fingerprint != state.fingerprint ||
-                JsonUtility.ToJson(grant.release) != JsonUtility.ToJson(catalog.release))
+                !Matches(grant, catalog.release))
                 throw new InvalidDataException("Catalog does not match signed release");
-            Check(grant.release.version);
+            Check(catalog.release.version);
             for (int i = 0; i < catalog.contents.Length; ++i)
             {
                 var item = catalog.contents[i];
                 if (item.manifest == null || !string.Equals(Digest(Encoding.UTF8.GetBytes(item.manifest)),
-                    grant.release.groups[i].manifestSha256, StringComparison.OrdinalIgnoreCase))
+                    catalog.release.groups[i].manifestSha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Unsigned installation manifest");
                 var expected = ContentFile.Parse(item.manifest);
                 if (expected.Length != item.files.Length || expected.Where((f, j) =>

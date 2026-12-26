@@ -1,5 +1,7 @@
 # GGResource
 
+**preview.9 预发布版**　[稳定版分流与上线验收](documents/protected-release.md#preview9-稳定版分流与上线验收)涵盖冷启动、包内基线、发布有效期、镜像缺件和健康版本保留。
+
 **preview.8 预发布版**　[上线与故障恢复](documents/protected-release.md#preview8-上线与故障恢复)涵盖发布检查点、双路径撤回、镜像容灾和启动确认。
 
 **preview.7 预发布版**　[恢复与迁移指南](documents/protected-release.md#preview7-启动与恢复)说明按版本隔离、撤回重放、跨三版救援和低空间续签。运行时与 Editor 必须配套升级。
@@ -8,7 +10,7 @@
 
 **统一热更新**　[preview.5 迁移说明](documents/hot-update.md#preview5-可靠性与迁移)涵盖回滚持久化、异常退出清理、下载取消与混合发布。已发布版本见下方链接。
 
-[安装与发布指南](documents/hot-update.md) 介绍整套激活、离线回滚和启动恢复。GGHotUpdate [运行时](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.8) 和 [发布工具](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.8) 均为 `0.1.0-preview.8`，配套 [Transport preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)，支持跨组并发控制、断点续传和增量 ZIP。GGLua 沿用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1)。
+[安装与发布指南](documents/hot-update.md) 介绍整套激活、离线回滚和启动恢复。GGHotUpdate [运行时](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.9) 和 [发布工具](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.9) 均为 `0.1.0-preview.9`，配套 [Transport preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)，支持跨组并发控制、断点续传和增量 ZIP。GGLua 沿用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1)。
 
 [统一热更新架构图](documents/hot-update.md#统一热更新架构图) · [热更新原理图](documents/hot-update.md#热更新原理图) · [在线交互体验](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html)
 
@@ -46,7 +48,7 @@
 
 ## 快速开始
 
-需要发布配置表、资源包和脚本时，打开 [JSON 发布配置与 Release Manager](documents/release-manager.md)。可以逐组设置包含和排除规则，预览新增、修改、删除及下载量，再发布一套版本。窗口随 `HotUpdate.Editor` 的 main 源码提供，已发布的 preview.8 标签仍保留原单组入口。
+需要发布配置表、资源包和脚本时，打开 [JSON 发布配置与 Release Manager](documents/release-manager.md)。可以逐组设置包含和排除规则，预览新增、修改、删除及下载量，再发布一套版本。窗口随 `HotUpdate.Editor` preview.9 提供，已发布的 preview.8 标签仍保留原单组入口。
 
 只需要普通 AssetBundle 加载时，可在 Unity Package Manager 安装独立的 **Native AssetBundles 0.1.0-preview.1**。它支持本地文件和 HTTP(S)、按顺序预载依赖，以及释放时统一卸载。[安装地址与示例](documents/native-bundle-loader.md)
 
