@@ -8,21 +8,86 @@ internal sealed class CandidateProbe : IDisposable
 {
     public void Dispose() { }
 
+    private static async Task VerifyRoute(string root, string mode)
+    {
+        int faults = 0;
+        int switches = -1;
+        var endpoint = new Uri("https://fixture.invalid/current.json");
+        RangeTransport.Fault = uri =>
+        {
+            if (!uri.AbsolutePath.StartsWith("/bad/")) return;
+            Interlocked.Increment(ref faults);
+            if (mode == "digest") throw new TransferFailure("digest", 200, true);
+            throw new TransferFailure("status", mode == "limit" ? 503 : int.Parse(mode));
+        };
+        var options = new UpdateOptions { RetryBudget = 0, MirrorSwitchBudget = mode == "limit" ? 0 : 32 };
+        using var manager = new HotUpdateManager<CandidateProbe>(root, "1.2.3", new[] { "table" },
+            (_, _) => Task.FromResult(new CandidateProbe()), null, null, e =>
+            {
+                if (e.Stage == "transfer")
+                {
+                    switches = e.MirrorSwitches;
+                    if (e.Retries != 0) throw new Exception("Retry limit ignored");
+                }
+            });
+        try
+        {
+            if (await manager.UpdateAsync(endpoint, options) != UpdateStatus.Installed ||
+                mode == "limit" || mode == "401" || mode == "403")
+                throw new Exception("Incorrect installation");
+            int expected = mode == "404" ? 21 : 1;
+            if (faults != expected || switches != expected || manager.LastObserverError != null)
+                throw new Exception($"Unexpected route {mode}: {faults}, {switches}");
+        }
+        catch (UnauthorizedAccessException) when (mode == "401" || mode == "403")
+        {
+            if (faults != 1 || switches != 0 || manager.Active != null) throw;
+        }
+        catch (IOException) when (mode == "limit")
+        {
+            if (faults != 1 || switches != 0 || manager.Active != null) throw;
+        }
+    }
+
     internal static async Task Run(string root, string phase)
     {
         RangeTransport.Source = root;
+        if (phase.StartsWith("manager-route-"))
+        {
+            await VerifyRoute(root, phase.Substring("manager-route-".Length));
+            return;
+        }
         var policy = JsonUtility.FromJson<ReleaseProtection>(File.ReadAllText(Path.Combine(root, "keys.json")));
         using var manager = new HotUpdateManager<CandidateProbe>(root, "1.2.3", new[] { "table" },
             (view, _) =>
             {
-                if (view.Version == "v2")
+                if (view.Version == "v2" && phase != "manager-normal")
                 {
+                    if (phase == "manager-classify") throw new InvalidOperationException("Bad bundle");
                     if (phase == "manager-reject") throw new InvalidDataException("Rejected content");
                     // The next process must first restore v1 without forgiving the failed v2.
                     Environment.Exit(77);
                 }
                 return Task.FromResult(new CandidateProbe());
             }, null, policy);
+        manager.ClassifyFactoryError = error => error is InvalidOperationException
+            ? ReleaseFailureKind.RuntimeInitialization : ReleaseFailureKind.Unknown;
+        if (phase == "manager-normal")
+        {
+            await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json"));
+            manager.ConfirmHealthy();
+            return;
+        }
+        if (phase == "manager-kill" || phase == "manager-prompt")
+        {
+            var options = new UpdateOptions
+            {
+                Progress = (stage, _, _) => { if (stage == "transfer") Environment.Exit(77); },
+                Confirm = (_, _, _) => { if (phase == "manager-prompt") Environment.Exit(77); return Task.FromResult(true); }
+            };
+            await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json"), options);
+            throw new Exception("Missing interruption");
+        }
         if (phase == "manager-offline" || phase == "manager-blocked")
         {
             bool expected = phase == "manager-offline";
@@ -42,6 +107,7 @@ internal sealed class CandidateProbe : IDisposable
         }
         catch (InvalidDataException ex) when (phase == "manager-rescue" &&
             ex.Message == "Release withdrawn or quarantined: v2") { }
+        catch (InvalidDataException ex) when (phase == "manager-classify" && ex.InnerException is InvalidOperationException) { }
         catch (InvalidDataException ex) when (phase == "manager-reject" &&
             ex.Message == "Rejected content") { }
         if (manager.Active?.Files.Version != "v1") throw new Exception("Missing healthy fallback");
@@ -63,12 +129,14 @@ namespace GGFramework.GGNetwork.Transport
     internal sealed class RangeTransport : IDisposable
     {
         internal static string Source;
+        internal static Action<Uri> Fault;
         public void Dispose() { }
         public Task ReceiveAsync(Uri uri, string part, long offset, long length, long limit, int timeout,
             CancellationToken token, Action<int> progress, byte[] post = null)
         {
             token.ThrowIfCancellationRequested();
             if (offset != 0 || uri.Host != "fixture.invalid") throw new InvalidOperationException();
+            Fault?.Invoke(uri);
             var bytes = File.ReadAllBytes(Path.Combine(Source, Path.GetFileName(uri.AbsolutePath)));
             File.WriteAllBytes(part, bytes);
             progress?.Invoke(bytes.Length);

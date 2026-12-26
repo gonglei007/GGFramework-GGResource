@@ -22,6 +22,8 @@ namespace GGFramework.GGHotUpdate
         // Stable installation bucket, assigned by the host. A negative value opts out of partial rollouts.
         public int bucket = -1;
         public long minimumSequence;
+        // A fresh verified response is required in each manager before local recovery.
+        public bool requireOnline;
     }
 
     [Serializable]
@@ -47,14 +49,16 @@ namespace GGFramework.GGHotUpdate
         public string Reason { get; }
         public long PayloadBytes { get; }
         public int Retries { get; }
+        public int MirrorSwitches { get; }
         public long TransferMilliseconds { get; }
-        internal ReleaseEvent(string stage, string version, string reason, long bytes = 0, int retries = 0, long elapsed = 0)
+        internal ReleaseEvent(string stage, string version, string reason, long bytes = 0, int retries = 0, long elapsed = 0, int switches = 0)
         {
             Stage = stage;
             Version = version;
             Reason = reason;
             PayloadBytes = bytes;
             Retries = retries;
+            MirrorSwitches = switches;
             TransferMilliseconds = elapsed;
         }
     }
@@ -170,7 +174,7 @@ namespace GGFramework.GGHotUpdate
                 throw new InvalidDataException("Invalid or mismatched safety journal");
             string expected = value.checksum;
             // Verify preview.6 in its original field order before adding any new fields.
-            bool legacy = value.schema == 0 && !text.Contains("\"schema\"");
+            bool legacy = value.schema == 0;
             if (string.IsNullOrEmpty(expected) || expected != Checksum(legacy ?
                 JsonUtility.FromJson<LegacyJournal>(text) : value))
                 throw new InvalidDataException("Corrupt safety journal");
@@ -202,13 +206,46 @@ namespace GGFramework.GGHotUpdate
             if (!intentWritten)
             {
                 withdrawal.checksum = Checksum(withdrawal);
-                ReleaseSetStore.Replace(Intent, withdrawal, default);
-                intentWritten = true;
+                try
+                {
+                    ReleaseSetStore.Replace(Intent, withdrawal, default);
+                    intentWritten = true;
+                }
+                catch (Exception intentError) when (ReleaseSetStore.IsStorageError(intentError))
+                {
+                    // Failure can be specific to the sidecar path. The primary journal
+                    // alone is a durable fence, even if the application exits immediately.
+                    try { Save(withdrawal); }
+                    catch (Exception primaryError) when (ReleaseSetStore.IsStorageError(primaryError))
+                    {
+                        report("withdrawal-storage-failed", null, "both");
+                        throw new IOException("Cannot persist withdrawal",
+                            new AggregateException(intentError, primaryError));
+                    }
+                    withdrawal = null;
+                    report("withdrawal-persisted", null, "primary-only");
+                    return;
+                }
             }
             Save(withdrawal);
             File.Delete(Intent);
             withdrawal = null;
             intentWritten = false;
+        }
+
+        internal bool NeedsOnline => policy.requireOnline && !authorized;
+        private bool authorized;
+
+        // Factory startup is covered by Begin. Do not charge this VM for time spent
+        // waiting for an unrelated candidate. Resume only if handed back to the caller.
+        internal bool Suspend(string version)
+        {
+            if (state.pending != version) return false;
+            var next = Copy();
+            ClearPending(next);
+            Save(next);
+            report("standby", version, null);
+            return true;
         }
 
         internal bool Blocked(string version) => (withdrawal ?? state).denied.Contains(version);
@@ -349,6 +386,7 @@ namespace GGFramework.GGHotUpdate
                 }
                 foreach (var id in added) report("withdrawn", id, null);
             }
+            authorized = true;
             eligible = grant.rollout == 100 || policy.bucket >= 0 && policy.bucket < grant.rollout;
             return grant.release;
         }

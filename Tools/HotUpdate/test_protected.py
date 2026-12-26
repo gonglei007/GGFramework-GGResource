@@ -92,7 +92,7 @@ class ProtectedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 send(**change)
         self.assertEqual(Handler.writes, [])
-        signed = send()
+        signed = send(initialize=True)
         self.assertEqual(Handler.files[self.pointer], signed)
         self.assertEqual(Handler.writes[-1], self.pointer)
         self.assertTrue(all(not k.endswith('current.json') for k in Handler.writes))
@@ -118,3 +118,62 @@ class ProtectedTests(unittest.TestCase):
         self.assertEqual(Handler.files[self.pointer], signed)
         Handler.fail = None
         self.assertEqual(send(sequence=4, rollout=0), Handler.files[self.pointer])
+
+    def test_history_cas_recovery_and_trust(self):
+        openssl = shutil.which("openssl")
+        key = self.root.parent / "one.pem"
+        rotated = self.root.parent / "two.pem"
+        old_public = self.root.parent / "old.pub"
+        for k in (key, rotated):
+            subprocess.run([openssl, "genrsa", "-out", str(k), "2048"], check=True, capture_output=True)
+        old_public.write_bytes(subprocess.check_output([openssl, "rsa", "-in", str(key), "-pubout"]))
+        options = dict(clients=["1.2.3"], groups=self.groups, key=key, key_id="qa", channel="internal",
+                       platform="demo", sequence=12, expires=int(time.time()) + 3600,
+                       revoked=["bad"], rollout=100, openssl=openssl)
+
+        def send(**changes):
+            return publish_protected(self.root, "s1", self.origin, **{**options, **changes})
+
+        def refused(**changes):
+            before = Handler.files.copy()
+            with self.assertRaises((ValueError, RuntimeError)):
+                send(**changes)
+            self.assertEqual(Handler.files, before)
+
+        state = "/content/release-sets/.history/latest.json"
+        immutable = "/content/release-sets/grants/12.json"
+        refused()
+        first = send(initialize=True)
+        digest = hashlib.sha256(first).hexdigest()
+        self.assertEqual(Handler.files[state], first)
+        refused(initialize=True)
+        del Handler.files[self.pointer]
+        refused(sequence=13, revoked=[])
+        refused(sequence=13)
+        refused(sequence=13, recover_sha256="0"*64)
+        refused(sequence=13, recover_sha256=digest, revoked=[])
+        refused(sequence=11, recover_sha256=digest)
+        self.assertEqual(send(recover_sha256=digest), first)
+        del Handler.files[state]
+        refused(sequence=13)
+        self.assertEqual(send(recover_sha256=digest), first)
+        Handler.files[immutable] = b"corrupt"
+        refused(sequence=13)
+        Handler.files[immutable] = first
+        wrong = json.loads(first)
+        wrong["signature"] = base64.b64encode(bytes(256)).decode()
+        Handler.files[state] = Handler.files[self.pointer] = json.dumps(wrong).encode()
+        refused(sequence=13)
+        Handler.files[state] = Handler.files[self.pointer] = first
+        refused(sequence=13, key=rotated, key_id="new")
+        Handler.fail = self.pointer
+        with self.assertRaises(RuntimeError):
+            send(sequence=13, revoked=["bad", "bad2"])
+        Handler.fail = None
+        next_sha = hashlib.sha256(Handler.files[state]).hexdigest()
+        self.assertEqual(Handler.files[self.pointer], first)
+        refused(sequence=14)
+        refused(sequence=14, recover_sha256=next_sha)
+        send(sequence=14, revoked=["bad", "bad2"], recover_sha256=next_sha,
+             previous_public_key=old_public, key=rotated, key_id="new")
+        self.assertEqual(Handler.files[state], Handler.files[self.pointer])

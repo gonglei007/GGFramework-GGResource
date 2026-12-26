@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -17,6 +18,7 @@ namespace GGFramework.GGHotUpdate
         public double? SecondsRemaining { get; internal set; }
         public int ActiveRequests { get; internal set; }
         public int Retries { get; internal set; }
+        public int MirrorSwitches { get; internal set; }
     }
 
     // One budget for the descriptor, manifests, archives, integrity failures and all mirrors.
@@ -32,7 +34,10 @@ namespace GGFramework.GGHotUpdate
         private readonly Stopwatch clock = new Stopwatch();
         private readonly Random jitter = new Random();
         private long planned, received, remaining;
-        private int retries, active;
+        private int retries, active, switches;
+        private readonly Dictionary<Uri, long> cooling = new Dictionary<Uri, long>();
+        private readonly Stopwatch uptime = Stopwatch.StartNew();
+        internal int MirrorSwitches => Volatile.Read(ref switches);
         private bool unknown;
         internal long PayloadBytes => Interlocked.Read(ref received);
         internal int Retries => Volatile.Read(ref retries);
@@ -116,11 +121,35 @@ namespace GGFramework.GGHotUpdate
             finally { File.Delete(temp); }
         }
 
-        private static Uri[] Paths(Uri[] mirrors, string path)
+        // Score the configured base URI (including its path), not individual files.
+        // A cooling mirror remains a last resort. After 30s only one request probes
+        // the preferred route, while concurrent workers keep using the live route.
+        private Uri[] Paths(Uri[] mirrors, string path)
         {
             string relative = string.Join("/", ContentFile.SafePath(path).Split('/').Select(Uri.EscapeDataString));
-            return mirrors.Select(m => new Uri(m, relative)).ToArray();
+            lock (cooling)
+            {
+                bases.UnionWith(mirrors);
+                var ordered = mirrors.Distinct().OrderBy(m =>
+                    cooling.TryGetValue(m, out long until) && until > uptime.ElapsedMilliseconds).ToArray();
+                if (cooling.ContainsKey(ordered[0]))
+                    cooling[ordered[0]] = uptime.ElapsedMilliseconds + 30000;
+                return ordered.Select(m => new Uri(m, relative)).ToArray();
+            }
         }
+
+        private void Observe(Uri url, bool failed)
+        {
+            lock (cooling)
+            {
+                var origin = bases.Where(m => m.IsBaseOf(url)).OrderByDescending(m => m.AbsolutePath.Length).FirstOrDefault();
+                if (origin == null) return;
+                if (failed) cooling[origin] = uptime.ElapsedMilliseconds + 30000;
+                else cooling.Remove(origin);
+            }
+        }
+
+        private readonly HashSet<Uri> bases = new HashSet<Uri>();
 
         private async Task Fetch(Uri[] urls, string label, string part, string hash, long length,
             long limit, bool payload, byte[] post = null)
@@ -181,6 +210,7 @@ namespace GGFramework.GGHotUpdate
                     finally { Interlocked.Decrement(ref active); }
                     if (!string.IsNullOrEmpty(hash) && !Matches(part, hash, token))
                         throw new TransferFailure("Digest mismatch", 200, true);
+                    Observe(urls[index], false);
                     if (payload && options.AdaptiveConcurrency)
                         lock (jitter)
                             if (concurrency < options.Concurrency && ++successes >= 4)
@@ -198,6 +228,7 @@ namespace GGFramework.GGHotUpdate
                     if (status == 401 || status == 403)
                         throw new UnauthorizedAccessException("Authorization rejected for " + label, error);
                     bool transient = status == 0 || status == 408 || status == 429 || status >= 500;
+                    if (transient || error.DiscardPartial) Observe(urls[index], true);
                     if (transient && payload && options.AdaptiveConcurrency)
                         lock (jitter)
                         {
@@ -206,7 +237,7 @@ namespace GGFramework.GGHotUpdate
                         }
                     bool nextMirror = urls.Length > 1 && index + 1 < urls.Length;
                     bool retryable = transient || error.DiscardPartial;
-                    if ((!nextMirror && (!retryable || extra >= options.Retries)) || !TakeRetry())
+                    if ((!nextMirror && (!retryable || extra >= options.Retries)) || !TakeRetry(nextMirror))
                         throw new IOException("Transfer failed (" + error.Message + "): " + label, error);
                     if (nextMirror) index++;
                     else { extra++; index = 0; }
@@ -224,10 +255,16 @@ namespace GGFramework.GGHotUpdate
             }
         }
 
-        private bool TakeRetry()
+        private bool TakeRetry(bool switchMirror)
         {
             lock (jitter)
             {
+                if (switchMirror)
+                {
+                    if (switches >= options.MirrorSwitchBudget) return false;
+                    switches++;
+                    return true;
+                }
                 if (retries >= options.RetryBudget) return false;
                 retries++;
                 return true;
@@ -247,7 +284,7 @@ namespace GGFramework.GGHotUpdate
             {
                 PlannedBytes = unknown ? -1 : planned, ReceivedBytes = bytes, RemainingBytes = left,
                 BytesPerSecond = rate, SecondsRemaining = left == 0 ? 0 : rate > 0 && left > 0 ? left / rate : (double?)null,
-                ActiveRequests = Volatile.Read(ref active), Retries = Volatile.Read(ref retries)
+                ActiveRequests = Volatile.Read(ref active), Retries = Volatile.Read(ref retries), MirrorSwitches = this.MirrorSwitches
             });
         }
     }

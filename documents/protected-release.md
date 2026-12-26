@@ -1,6 +1,31 @@
 # 受保护热更新接入与值班手册
 
-当前预发布版为 GGHotUpdate 和 GGHotUpdate.Editor 0.1.0-preview.7。传输层仍是 Transport 0.1.0-preview.6。示例面向配置表、AssetBundle 和 Lua 组成的完整版本集。
+当前预发布版为 GGHotUpdate 和 GGHotUpdate.Editor 0.1.0-preview.8。传输层仍是 Transport 0.1.0-preview.6。示例面向配置表、AssetBundle 和 Lua 组成的完整版本集。
+
+## preview.8 上线与故障恢复
+
+### 发布作业
+
+每个渠道和平台使用独立的源站前缀。发布工具在源站保存三份签名信封。保存顺序为不可变的 `release-sets/grants/<sequence>.json`、独立的 `release-sets/.history/latest.json`、公开的 `release-sets/protected.json`。两个可变对象使用强 ETag 条件写入并回读，禁用长期缓存。请确保源站允许访问 .history 目录，并将最新授权的摘要和序号存入独立于源站的发布记录。
+
+| 场景 | 在下方签名发布命令中追加的参数和检查 |
+| --- | --- |
+| 新建空环境 | 确认两份可变记录从未创建后，仅首次使用 `--initialize --apply` |
+| 正常发布 | 使用 `--apply`。工具验证检查点签名、渠道、平台、不可变历史摘要、序号和撤回集合 |
+| 从 preview.7 升级 | 从可信作业记录核对最近一次授权的 SHA-256，使用 `--recover-sha256 "$LAST_SHA256" --apply` 建立检查点，并保留历史撤回名单 |
+| 入口丢失或写入中断 | 停止放量。核对检查点与 grants 下的原件，用检查点摘要显式恢复。若入口仍在，新的授权也必须覆盖其历史。可重发完全相同的授权或用更高序号签发 |
+| 轮换密钥 | 首次改用新私钥时带上 `--previous-public-key "$OLD_PUBLIC_PEM"` 验证历史，客户端应已内置新公钥 |
+| 两份可变记录都丢失 | 停止普通发布，从独立备份核验最高已签发序号并恢复可信记录。已有环境禁止再次初始化 |
+
+授权已过期仍须保留其撤回决定。检查点和公开入口发生冲突时，普通发布失败，值班者应先核实发布作业记录。维持单渠道单发布作业，避免多个作业同时恢复。若整个源站被还原到一致的旧快照，仍需借助独立台账识别回退。
+
+### 客户端
+
+1. 新撤回先在内存禁用。意图文件不可写时尝试直接原子写主日志，成功会上报 `withdrawal-persisted / primary-only`。两者均不可写则报告 `withdrawal-storage-failed / both`，关闭旧对象。当前实例后续操作须先补写成功。
+2. 若没有任何写入成功便退出，磁盘无法保存本次决定。高风险业务应在应用内提前配置 `ReleaseProtection.requireOnline = true`，每次创建管理器后先成功获取并验证在线授权。此前 RestoreAsync 和 RollbackAsync 返回 false。此策略阻止纯离线恢复，无法证明在线边缘一定已刷新，仍须核对边缘摘要和授权有效期。
+3. 在线检查先恢复已有运行时。工厂阶段继续计数，等待确认、下载、复制和校验新版本时旧运行时进入 `standby`，在返回旧内容给业务前重新登记启动。强杀下载和强杀工厂应分别测试。
+4. 宿主可给管理器的 `ClassifyFactoryError` 赋值。仅将确定性的业务内容异常映射为 `InvalidContent` 或 `RuntimeInitialization`。框架包装为 InvalidDataException 并保留原异常，更新失败计数。I/O、权限、取消、外部服务、未识别异常和分类器异常不计为内容失败。诊断事件为 `factory-failed`，Reason 给出分类。
+5. 成功流程将管理器随业务数据移交到首个场景。场景加载、数据接收、账户资料和首页就绪后确认一次。外部取消或认证失败调用 AbandonStartup，内容崩溃保留 pending。快速重试先等待上一次下载任务的 finally 完成并释放写锁。
 
 ## preview.7 启动与恢复
 
@@ -58,7 +83,7 @@ python Tools/HotUpdate/publish.py "$OUTPUT" release-sets "$SET_ID" "$ORIGIN" \
   --sequence "$SEQUENCE" --expires "$EXPIRES" --rollout 10
 ```
 
-默认仅本地验证并打印签名入口的 SHA-256。执行正式变更时在相同参数后加 `--apply`。发布器校验所有文件，上传不可变分组和版本集，保存 release-sets/grants/序号.json，最后使用强 ETag 条件写入 protected.json 并回读。源站需要支持 GET、PUT、If-Match、If-None-Match。相同序号只有完全相同的授权可以重试。不要用同一个版本 ID 表示不同的内容。
+默认仅本地验证并打印签名入口的 SHA-256，不检查源站历史。首次初始化或旧环境迁移请先按上方发布作业表选择模式。执行正式变更时在相同参数后加 `--apply`。发布器校验所有文件，上传不可变分组和版本集，保存 release-sets/grants/序号.json 及签名检查点，最后使用强 ETag 条件写入 protected.json 并回读。源站需要支持 GET、PUT、If-Match、If-None-Match。相同序号只有完全相同的授权可以重试。不要用同一个版本 ID 表示不同的内容。
 
 | 操作 | 选择的内容 | 授权要求 |
 | --- | --- | --- |

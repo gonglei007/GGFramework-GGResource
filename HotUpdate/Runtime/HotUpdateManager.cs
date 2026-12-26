@@ -7,6 +7,11 @@ using UnityEngine;
 
 namespace GGFramework.GGHotUpdate
 {
+    public enum ReleaseFailureKind
+    {
+        Unknown, Network, Storage, Authorization, Cancelled, InvalidContent, RuntimeInitialization, ExternalService
+    }
+
     public sealed class ActiveRelease<T> where T : class, IDisposable
     {
         public ReleaseView Files { get; }
@@ -24,6 +29,18 @@ namespace GGFramework.GGHotUpdate
         private readonly ReleaseSafety safety;
         private readonly Action<ReleaseEvent> observer;
         public Exception LastObserverError { get; private set; }
+        // Optional host classification for exceptions from the isolated factory only.
+        public Func<Exception, ReleaseFailureKind> ClassifyFactoryError { get; set; }
+
+        private ReleaseFailureKind Classify(Exception error, CancellationToken token)
+        {
+            if (token.IsCancellationRequested || error is OperationCanceledException) return ReleaseFailureKind.Cancelled;
+            if (error is UnauthorizedAccessException) return ReleaseFailureKind.Authorization;
+            if (error is InvalidDataException) return ReleaseFailureKind.InvalidContent;
+            if (error is IOException) return ReleaseFailureKind.Storage;
+            try { return ClassifyFactoryError?.Invoke(error) ?? ReleaseFailureKind.Unknown; }
+            catch (Exception failure) { LastObserverError = failure; return ReleaseFailureKind.Unknown; }
+        }
 
         private void Report(string stage, string version, string reason = null)
         {
@@ -129,6 +146,7 @@ namespace GGFramework.GGHotUpdate
         {
             token.ThrowIfCancellationRequested();
             safety?.EnsureDurable();
+            if (safety?.NeedsOnline == true) return false;
             if (Active != null) return true;
             selection = ReadSelection(out var commit);
             try { await Task.Run(() => store.RecoverPending(selection, token), token); }
@@ -172,6 +190,7 @@ namespace GGFramework.GGHotUpdate
             {
                 token.ThrowIfCancellationRequested();
                 safety?.EnsureDurable();
+                if (safety?.NeedsOnline == true) return false;
                 if (Active == null) selection = ReadSelection(out _);
                 if (selection.previous == null) return false;
                 await Activate(selection.previous, selection.active, Commit.Required, token);
@@ -186,6 +205,7 @@ namespace GGFramework.GGHotUpdate
         {
             Enter();
             string attempted = null;
+            ActiveRelease<T> standby = null;
             try
             {
                 var o = options ?? new UpdateOptions();
@@ -239,7 +259,10 @@ namespace GGFramework.GGHotUpdate
                         Active = null;
                         Close(revoked.Runtime);
                     }
+                    bool restoring = Active == null;
                     await RestoreCore(token);
+                    if (restoring && eligible && Active != null && safety.Suspend(Active.Files.Version))
+                        standby = Active;
                     if (!eligible)
                     {
                         Report("held", release.version, "rollout");
@@ -316,7 +339,7 @@ namespace GGFramework.GGHotUpdate
                 finally
                 {
                     Emit(new ReleaseEvent("transfer", release.version, null, session.PayloadBytes,
-                        session.Retries, session.ElapsedMilliseconds));
+                        session.Retries, session.ElapsedMilliseconds, session.MirrorSwitches));
                     if (selection.active != next && Directory.Exists(dir))
                         try { await Task.Run(() => Directory.Delete(dir, true)); } catch (Exception error) { LastCleanupError = error; }
                     await session.Trim();
@@ -328,7 +351,23 @@ namespace GGFramework.GGHotUpdate
                 Report("failed", attempted, error.GetType().Name);
                 throw;
             }
-            finally { busy = false; }
+            finally
+            {
+                try
+                {
+                    if (standby != null && ReferenceEquals(standby, Active))
+                    {
+                        try { safety.Begin(standby.Files.Version); }
+                        catch
+                        {
+                            Active = null;
+                            Close(standby.Runtime);
+                            throw;
+                        }
+                    }
+                }
+                finally { busy = false; }
+            }
         }
 
         private ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token)
@@ -369,7 +408,13 @@ namespace GGFramework.GGHotUpdate
             catch (Exception error)
             {
                 if (!ReferenceEquals(runtime, Active?.Runtime)) Close(runtime);
-                undo?.Invoke(runtime == null && error is InvalidDataException && !token.IsCancellationRequested);
+                if (runtime != null) { undo?.Invoke(false); throw; }
+                var kind = Classify(error, token);
+                bool rejected = kind == ReleaseFailureKind.InvalidContent || kind == ReleaseFailureKind.RuntimeInitialization;
+                undo?.Invoke(rejected);
+                Report("factory-failed", view.Version, kind.ToString());
+                if (rejected && !(error is InvalidDataException))
+                    throw new InvalidDataException("Rejected release runtime: " + view.Version, error);
                 throw;
             }
             Report("activated", view.Version, IsMemoryOnly ? "memory-only" : null);

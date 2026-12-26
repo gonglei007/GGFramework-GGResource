@@ -128,6 +128,39 @@ class ProcessRecoveryTests(unittest.TestCase):
         self.assertEqual(set(result["denied"]), {"old", "v2"})
         self.assertEqual(result["schema"], 7)
 
+    def interrupted(self, stage):
+        _, key = self.create_policy()
+        self.publish(key, "v1", 1)
+        self.manager("initial")
+        self.publish(key, "v2", 2)
+        for _ in range(2):
+            self.manager(stage, 77)
+        self.manager("offline")
+        self.assertNotIn("v1", json.loads((self.root / "release-safety.json").read_bytes())["denied"])
+
+    def test_transfer_death_preserves_rescue(self):
+        self.interrupted("kill")
+
+    def test_confirmation_death_preserves_rescue(self):
+        self.interrupted("prompt")
+
+    def test_classified_bundle_failure_counts(self):
+        self.candidate_failure("classify")
+
+    def test_preview6_schema_value_is_not_a_schema_field(self):
+        _, key = self.create_policy()
+        self.publish(key, "schema", 1)
+        self.manager("normal")
+        journal = self.root / "release-safety.json"
+        data = json.loads(journal.read_bytes())
+        legacy = {k: data[k] for k in ("channel", "platform", "fingerprint", "pending",
+                                       "healthy", "checksum", "sequence", "attempts", "denied")}
+        legacy["checksum"] = ""
+        legacy["checksum"] = hashlib.sha256(json.dumps(legacy, separators=(",", ":")).encode()).hexdigest()
+        journal.write_text(json.dumps(legacy))
+        self.manager("offline")
+        self.assertEqual(json.loads(journal.read_bytes())["healthy"], "schema")
+
     def test_factory_process_death_before_commit(self):
         self.candidate_failure("crash")
 
@@ -136,6 +169,25 @@ class ProcessRecoveryTests(unittest.TestCase):
 
     def test_factory_rejection_counts_even_after_confirming_fallback(self):
         self.candidate_failure("reject")
+
+    def test_mirror_health_and_separate_budgets(self):
+        for mode in ["0", "408", "429", "500", "502", "503", "504", "digest", "404", "401", "403", "limit"]:
+            with self.subTest(mode=mode):
+                self.root = self.build / uuid.uuid4().hex
+                self.root.mkdir()
+                lines = []
+                for index in range(20):
+                    name = "item" + str(index)
+                    body = name.encode()
+                    (self.root / name).write_bytes(body)
+                    lines.append(f"sub/{name}|{hashlib.sha256(body).hexdigest()}|{len(body)}")
+                manifest = ("\n".join(lines) + "\n").encode()
+                (self.root / "files.txt").write_bytes(manifest)
+                group = dict(group="table", version="v1", plistName="files.txt",
+                             dataUrlList=["/bad/", "/good/"], enableClientVersions=["1.*.*"],
+                             manifestSha256=hashlib.sha256(manifest).hexdigest())
+                (self.root / "current.json").write_text(json.dumps(dict(version="v1", groups=[group])))
+                self.manager("route-" + mode)
 
     def test_uncommitted_installs_are_collected_on_reopen(self):
         unknown = self.root / uuid.uuid4().hex

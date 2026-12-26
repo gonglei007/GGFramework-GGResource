@@ -91,15 +91,17 @@ class Origin:
         finally:
             conn.close()
 
-    def read_grant(self, key, tag):
+    def read_envelope(self, key, tag):
         conn = self.connection(self.host, timeout=60)
         try:
             conn.request("GET", self.prefix + "/" + quote(key), headers={**self.headers, "If-Match": tag})
             response = conn.getresponse()
             if response.status != 200 or response.getheader("ETag") != tag:
                 raise RuntimeError("Pointer changed during preflight")
-            envelope = json.loads(response.read(8 * 1024 * 1024 + 1))
-            return json.loads(base64.b64decode(envelope["payload"], validate=True))
+            raw = response.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                raise ValueError("Oversize grant")
+            return raw
         finally:
             conn.close()
 
@@ -108,7 +110,7 @@ class Origin:
             status, _, _ = self.request("PUT", key, data, {
                 **condition, "Content-Length": str(path.stat().st_size),
                 "Content-Type": "application/json" if key.endswith(".json") else "application/octet-stream",
-                "Cache-Control": "no-cache" if key in ("release-sets/protected.json",) or key.endswith("/current.json") else "public,max-age=31536000,immutable",
+                "Cache-Control": "no-cache" if key in ("release-sets/protected.json", STATE) or key.endswith("/current.json") else "public,max-age=31536000,immutable",
             })
         if status not in (200, 201, 204):
             raise RuntimeError(f"PUT {key}: HTTP {status}")
@@ -180,7 +182,31 @@ def sign_set(release, *, key, key_id, channel, platform, sequence, expires, revo
                            signature=base64.b64encode(signature).decode()), separators=(",", ":")).encode()
 
 
-def publish_protected(root, version, origin, *, clients, groups, **options):
+STATE = "release-sets/.history/latest.json"
+
+
+def verified_prior(raw, options, previous_public_key):
+    envelope = json.loads(raw)
+    payload = base64.b64decode(envelope["payload"], validate=True)
+    signature = base64.b64decode(envelope["signature"], validate=True)
+    openssl = options["openssl"]
+    with tempfile.TemporaryDirectory() as scratch:
+        pem, sig = Path(scratch) / "p.pem", Path(scratch) / "s.bin"
+        sig.write_bytes(signature)
+        pem.write_bytes(subprocess.check_output([openssl, "rsa", "-in", str(options["key"]), "-pubout"]))
+        trusted = [pem] + ([previous_public_key] if previous_public_key else [])
+        if not any(subprocess.run([openssl, "dgst", "-sha256", "-verify", str(key), "-signature", str(sig)],
+                                  input=payload, capture_output=True).returncode == 0 for key in trusted):
+            raise ValueError("Untrusted publication history")
+    grant = json.loads(payload)
+    if grant["keyId"] != envelope["keyId"] or grant["channel"] != options["channel"] or grant["platform"] != options["platform"]:
+        raise ValueError("Mismatched publication scope")
+    # Expiry restricts execution, not the lifetime of a withdrawal.
+    return grant
+
+
+def publish_protected(root, version, origin, *, clients, groups, initialize=False,
+                      recover_sha256=None, previous_public_key=None, **options):
     if not clients or not groups:
         raise ValueError("Protected publication requires target clients and exact groups")
     objects, selected = plan(root, "release-sets", version)
@@ -203,7 +229,8 @@ def publish_protected(root, version, origin, *, clients, groups, **options):
         if origin is None:
             return signed
         # Keep legacy pointers separate. Both endpoints live beside the same relative group URLs.
-        upload_plan(objects, selected, "release-sets/protected.json", origin, options)
+        upload_plan(objects, selected, "release-sets/protected.json", origin, options,
+                    initialize, recover_sha256, previous_public_key)
         return signed
 
 
@@ -244,23 +271,49 @@ def deploy(root, group, version, origin):
     upload_plan(objects, selected, group + "/current.json", origin)
 
 
-def upload_plan(objects, selected, current, origin, protection=None):
-    status, tag, previous = origin.request("GET", current)
+def condition(status, tag):
     if status == 404:
-        condition = {"If-None-Match": "*"}
-    elif status == 200 and tag and not tag.startswith("W/"):
-        if protection is not None:
-            prior = origin.read_grant(current, tag)
-            sequence = protection["sequence"]
-            if prior["channel"] != protection["channel"] or prior["platform"] != protection["platform"]:
-                raise ValueError("Use a separate protected pointer per channel and platform")
-            if not set(prior["revoked"]).issubset(protection["revoked"]):
-                raise ValueError("Withdrawal list must include previously revoked versions")
-            if prior["sequence"] > sequence or prior["sequence"] == sequence and previous != objects[selected][1]:
-                raise ValueError("Sequence must advance, including on rollback")
-        condition = {"If-Match": tag}
-    else:
-        raise RuntimeError("Expected missing pointer or strong ETag")
+        return {"If-None-Match": "*"}
+    if status == 200 and tag and not tag.startswith("W/"):
+        return {"If-Match": tag}
+    raise RuntimeError("Expected missing pointer or strong ETag")
+
+
+def upload_plan(objects, selected, current, origin, protection=None, initialize=False,
+                recover_sha256=None, previous_public_key=None):
+    status, tag, previous = origin.request("GET", current)
+    switch = condition(status, tag)
+    if protection is not None:
+        code, etag, head = origin.request("GET", STATE)
+        checkpoint = condition(code, etag)
+        if initialize:
+            if recover_sha256 or status != 404 or code != 404:
+                raise ValueError("Initialize only an empty environment")
+        else:
+            if status == 404 and code == 404:
+                raise ValueError("Missing history and pointer. Restore trusted history or explicitly initialize")
+            divergent = status != 200 or code != 200 or head != previous
+            if divergent and not recover_sha256:
+                raise ValueError("Missing or divergent publication state. Require trusted recovery digest")
+            authoritative = head if code == 200 else previous
+            if recover_sha256 and recover_sha256.lower() != authoritative:
+                raise ValueError("Unexpected recovery digest")
+            for name, validator, digest_value in [(STATE, etag, head), (current, tag, previous)]:
+                if name == STATE and code == 404 or name == current and (status == 404 or not divergent):
+                    continue
+                raw = origin.read_envelope(name, validator)
+                if hashlib.sha256(raw).hexdigest() != digest_value:
+                    raise RuntimeError("Publication changed while verifying history")
+                prior = verified_prior(raw, protection, previous_public_key)
+                immutable = f"release-sets/grants/{prior['sequence']}.json"
+                recorded, _, checksum = origin.request("GET", immutable)
+                if recorded != 200 or checksum != digest_value:
+                    raise ValueError("Inconsistent immutable grant history")
+                if not set(prior["revoked"]).issubset(protection["revoked"]):
+                    raise ValueError("Withdrawal list must include previously revoked versions")
+                sequence = protection["sequence"]
+                if prior["sequence"] > sequence or prior["sequence"] == sequence and digest_value != objects[selected][1]:
+                    raise ValueError("Sequence must advance, including on rollback")
     for key, (path, sha) in objects.items():
         code, _, actual = origin.request("GET", key)
         if code == 404:
@@ -268,8 +321,12 @@ def upload_plan(objects, selected, current, origin, protection=None):
         elif code != 200 or actual != sha:
             raise RuntimeError("Immutable object conflict: " + key)
     path, sha = objects[selected]
+    # CAS the signed checkpoint before advancing the public pointer. A stopped
+    # writer leaves a detectable divergence, never an unrecorded public decision.
+    if protection is not None and ("If-None-Match" in checkpoint or head != sha):
+        origin.upload(STATE, path, sha, checkpoint)
     if status != 200 or previous != sha:
-        origin.upload(current, path, sha, condition)
+        origin.upload(current, path, sha, switch)
 
 
 if __name__ == "__main__":
@@ -278,6 +335,10 @@ if __name__ == "__main__":
         parser.add_argument(key)
     parser.add_argument("--apply", action="store_true", help="Upload, verify and switch the pointer")
     parser.add_argument("--sign-key", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--initialize", action="store_true")
+    mode.add_argument("--recover-sha256")
+    parser.add_argument("--previous-public-key", type=Path)
     parser.add_argument("--openssl", default="openssl")
     for field in ("key-id", "channel", "platform"):
         parser.add_argument("--" + field)
@@ -287,12 +348,13 @@ if __name__ == "__main__":
         parser.add_argument("--" + field, action="append", default=[])
     args = parser.parse_args()
     protected = [args.sign_key, args.key_id, args.channel, args.platform, args.sequence, args.expires, args.rollout]
-    if any(v is not None for v in protected) or args.client or args.require_group or args.revoke:
+    if any(v is not None for v in protected) or args.client or args.require_group or args.revoke or args.initialize or args.recover_sha256 or args.previous_public_key:
         if args.group != "release-sets" or any(v is None for v in protected):
             parser.error("Specify all signing options for release-sets, including --rollout")
         signed = publish_protected(args.root, args.version,
             Origin(args.origin, os.getenv("GG_RELEASE_TOKEN")) if args.apply else None,
-            clients=args.client, groups=args.require_group, key=args.sign_key, key_id=args.key_id,
+            clients=args.client, groups=args.require_group, initialize=args.initialize,
+            recover_sha256=args.recover_sha256, previous_public_key=args.previous_public_key, key=args.sign_key, key_id=args.key_id,
             channel=args.channel, platform=args.platform, sequence=args.sequence, expires=args.expires,
             revoked=args.revoke, rollout=args.rollout, openssl=args.openssl)
         print("Selected protected" if args.apply else "Verified locally", args.version, hashlib.sha256(signed).hexdigest())

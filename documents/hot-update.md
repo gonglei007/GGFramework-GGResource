@@ -2,9 +2,26 @@
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 
+## preview.8 预发布版
+
+运行时和编辑器包同步至 `0.1.0-preview.8`。请按[安装示例](#upm-安装与版本兼容)同时引用两个 Git 标签。发布历史升级、启用联网限制及故障处置见[生产保护手册](protected-release.md#preview8-上线与故障恢复)。
+
+每次下载会话独立跟踪镜像根地址。遇到超时、408、429、5xx 或需要丢弃残片的校验错误，将该镜像的优先级降低 30 秒。健康镜像优先，所有备选仍然失败时可回试降级节点。冷却结束后优先路由可再次探测。普通 404 仅对当前对象换源，401 和 403 立即中止。相同散文件摘要仍合并为一个任务。基础请求重试使用 `RetryBudget`，换源单独使用 `MirrorSwitchBudget`，默认分别为 16 和 32。两个预算和会话截止时间共同限制请求，进度和 transfer 事件分别提供 Retries 与 MirrorSwitches。
+
+### 双镜像验收
+
+在同级目录准备 GGFramework-GGNetwork 与 .NET SDK 8+，从 GGResource 根执行以下命令。脚本编译实际的下载器和 RangeTransport，以本机 HTTP/1.1 服务提供故障主镜像和健康备源。版本集只使用一组小文件，用 .NET 字段序列化器代替 Unity JSON。签名与真实 Lua 由其他用例覆盖。
+
+```sh
+python -B Tools/HotUpdate/verify_mirrors.py --files 1000
+python -B Tools/HotUpdate/verify_mirrors.py --files 1000 --short --concurrency 2
+```
+
+第一项默认并发 4 并复用连接。第二项显式返回 Connection: close。主源始终 503，期望安装完成，默认会话换源次数不超过 32。理想情况下仅首个清单换源一次。若备用源本身也反复断流，两个全局预算仍可能耗尽，客户端会保留旧版。发布前应分别测试真实 CDN 的连接复用、关闭和网络中断。首次本机 HTTP/1.0 隐式断开试验曾在数百个文件后耗尽预算，不能将 HTTP/1.1 通过结果外推到所有代理或设备。
+
 ## preview.7 启动恢复与撤回
 
-GGHotUpdate 与 GGHotUpdate.Editor 的发布版本为 `0.1.0-preview.7`。Transport 仍为 preview.6，Versioning 仍为 preview.1。接入、日志升级、断网与紧急撤回的故障处理见[生产保护手册](protected-release.md#preview7-启动与恢复)。可按[安装示例](#upm-安装与版本兼容)同时升级。
+上一版 GGHotUpdate 与 GGHotUpdate.Editor 的版本为 `0.1.0-preview.7`。Transport 仍为 preview.6，Versioning 仍为 preview.1。接入、日志升级、断网与紧急撤回的故障处理见[生产保护手册](protected-release.md#preview7-启动与恢复)。可按[安装示例](#upm-安装与版本兼容)同时升级。
 
 - 同一次启动先恢复 v1 再进入 v2 工厂，各版本独立累计未确认次数。v2 达到阈值后禁止再次进入工厂。
 - v1、v2 依次确认后撤回 v2，安装 v3 时保留仍有效的 v1。只有重新验签、完整性校验及业务授权均通过才能执行。
@@ -196,9 +213,9 @@ var current = manager.Active;
 
 配套 [Transport 0.1.0-preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)。Demo 通过 UPM Git 标签直接引用运行时、编辑器包和 Transport 的发布版本。
 
-已发布的 Unity 6000.7 安装示例使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.7` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
+已发布的 Unity 6000.7 安装示例使用 GGHotUpdate 和 GGHotUpdate.Editor 的 `0.1.0-preview.8` 及 GGLua 的 `0.1.0-preview.1`。三个包均提供 Git 标签和离线 UPM 附件。原有单组客户端仍可使用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/commit/d97ea7c9b07ff9c4986b860cd9be0573340a65f5)，跨组客户端需同时升级运行时和发布工具。
 
-[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.7) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.7)
+[GGHotUpdate 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.8) · [GGLua 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1) · [GGHotUpdate.Editor 发布页](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.8)
 
 将下面的依赖合入项目 `Packages/manifest.json`，保留其余包。只使用 GGLua 时可单独安装。GGHotUpdate.Editor 需要 GGHotUpdate，后者需要显式提供 Transport 和 Versioning 的 Git 来源。可对照 [Demo 清单](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/manifest.json) 与 [依赖锁](https://github.com/gonglei007/GGFramework-Demo/blob/main/unity_project/Packages/packages-lock.json)。
 
@@ -207,9 +224,9 @@ var current = manager.Active;
   "dependencies": {
     "com.gonglei.ggframework.ggresource.versioning": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/GGResource/Packages/com.gonglei.ggframework.ggresource.versioning#fb82f48dd87934ad800cc98716f3bf1b920df46a",
     "com.gonglei.ggframework.ggnetwork.transport": "https://github.com/gonglei007/GGFramework-GGNetwork.git?path=/Transport#transport-v0.1.0-preview.6",
-    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.7",
+    "com.gonglei.ggframework.gghotupdate": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.8",
     "com.gonglei.ggframework.gglua": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/Lua#lua-v0.1.0-preview.1",
-    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.7"
+    "com.gonglei.ggframework.gghotupdate.editor": "https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.8"
   }
 }
 ```

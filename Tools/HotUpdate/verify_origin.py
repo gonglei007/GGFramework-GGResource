@@ -71,7 +71,7 @@ def exercise_rollout(root, origin, edge):
             for seq, (version, percent, withdrawn) in enumerate([
                     ("v1", 100, []), ("v2", 10, []), ("v2", 100, []),
                     ("v2", 0, []), ("v1", 100, ["v2"])], start=1):
-                signed = publish_protected(root, version, origin, clients=["1.2.3"],
+                signed = publish_protected(root, version, origin, clients=["1.2.3"], initialize=seq == 1,
                     groups=["table", "bundle", "asset"], key=key, key_id="ephemeral",
                     channel="drill", platform="demo", sequence=seq, expires=int(time.time()) + 600,
                     revoked=withdrawn, rollout=percent, openssl=openssl)
