@@ -46,6 +46,8 @@
 
 ## 快速开始
 
+需要发布配置表、资源包和脚本时，打开 [JSON 发布配置与 Release Manager](documents/release-manager.md)。可以逐组设置包含和排除规则，预览新增、修改、删除及下载量，再发布一套版本。窗口随 `HotUpdate.Editor` 的 main 源码提供，已发布的 preview.8 标签仍保留原单组入口。
+
 只需要普通 AssetBundle 加载时，可在 Unity Package Manager 安装独立的 **Native AssetBundles 0.1.0-preview.1**。它支持本地文件和 HTTP(S)、按顺序预载依赖，以及释放时统一卸载。[安装地址与示例](documents/native-bundle-loader.md)
 
 需要按业务组管理请求、缓存和引用时，可安装 **GGResource Groups 0.1.0-preview.2** 并注入读取后端。完整工程的 `ResourceSystem` 也使用同一运行时。[分组包安装与生命周期](GGResource/Packages/com.gonglei.ggframework.ggresource.groups/README.md)

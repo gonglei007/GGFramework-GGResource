@@ -17,7 +17,7 @@ namespace GGFramework.GGHotUpdate.Editor
         public string[] mirrors;
     }
 
-    public static class ReleasePublisher
+    public static partial class ReleasePublisher
     {
         // CI: -executeMethod GGFramework.GGHotUpdate.Editor.ReleasePublisher.Build -ggRelease config.json
         [MenuItem("GGFramework/Hot Update/Publish release from JSON")]
@@ -54,19 +54,29 @@ namespace GGFramework.GGHotUpdate.Editor
                     .ToDictionary(x => x.path, x => x.hash);
             }
 
-            string temp = Path.Combine(root, ".staging-" + Guid.NewGuid().ToString("N"));
+            WriteSnapshot(build, source, root, last, previous, Enumerate(source));
+            Select(root, version);
+            return current;
+        }
+
+        private static void WriteSnapshot(ReleaseBuild build, string source, string root, string last,
+            Dictionary<string, string> previous, IEnumerable<string> inputs, bool staged = false)
+        {
+            string group = build.group, version = build.version;
+            string release = Path.Combine(root, version);
+            // A profile already owns a private staging tree. Avoid a second GUID and rename
+            // inside it (Unity's Windows file APIs still encounter MAX_PATH).
+            string temp = staged ? release : Path.Combine(root, ".staging-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(temp);
             try
             {
                 var lines = new List<string>();
                 var changed = new List<string>();
-                foreach (string file in Enumerate(source).OrderBy(x => x, StringComparer.Ordinal))
+                foreach (string file in inputs.OrderBy(x => x, StringComparer.Ordinal))
                 {
                     string name = ContentFile.SafePath(file.Substring(source.Length).Replace('\\', '/'));
                     if (name.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (new[] { "files.txt", "achieve.zip", "delta.zip", "release.json", "removed.txt" }
-                        .Contains(name, StringComparer.OrdinalIgnoreCase))
-                        throw new InvalidDataException("Reserved release filename: " + name);
+                    CheckName(name);
                     string dest = Path.Combine(temp, name);
                     Directory.CreateDirectory(Path.GetDirectoryName(dest));
                     File.Copy(file, dest);
@@ -100,11 +110,23 @@ namespace GGFramework.GGHotUpdate.Editor
                     throw new ArgumentException("Invalid client patterns");
                 string json = JsonUtility.ToJson(new HotfixResponse { code = 200, data = info }, true);
                 File.WriteAllText(Path.Combine(temp, "release.json"), json);
-                Directory.Move(temp, release);
-                Select(root, version);
-                return current;
+                if (!staged) MoveSnapshot(temp, release);
             }
-            finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+            finally { if (!staged && Directory.Exists(temp)) Directory.Delete(temp, true); }
+        }
+
+        private static void MoveSnapshot(string source, string target)
+        {
+            // Readers on Windows can briefly hold files open after the digest pass.
+            for (int attempt = 0; ; attempt++)
+            {
+                try { Directory.Move(source, target); return; }
+                catch (IOException e) when (e.GetType() == typeof(IOException) && attempt < 4 &&
+                    Directory.Exists(source) && !Directory.Exists(target) && !File.Exists(target))
+                {
+                    System.Threading.Thread.Sleep(100 << attempt);
+                }
+            }
         }
 
         public static void Rollback(string output, string group, string version)
@@ -141,6 +163,12 @@ namespace GGFramework.GGHotUpdate.Editor
             string root = Path.Combine(output, "release-sets");
             Directory.CreateDirectory(root);
             using var writer = new FileStream(Path.Combine(root, ".publish"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+            return PublishSetLocked(output, version, groups);
+        }
+
+        private static string PublishSetLocked(string output, string version, IReadOnlyDictionary<string, string> groups)
+        {
+            string root = Path.Combine(output, "release-sets");
             if (string.Equals(version, "current", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(version, "protected", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Reserved set version");
@@ -227,6 +255,13 @@ namespace GGFramework.GGHotUpdate.Editor
                 else File.Move(next, current);
             }
             finally { if (File.Exists(next)) File.Delete(next); }
+        }
+
+        private static void CheckName(string name)
+        {
+            if (new[] { "files.txt", "achieve.zip", "delta.zip", "release.json", "removed.txt" }
+                .Contains(ContentFile.SafePath(name).Split('/')[0], StringComparer.OrdinalIgnoreCase))
+                throw new InvalidDataException("Reserved release filename: " + name);
         }
 
         private static string Segment(string s) =>

@@ -276,6 +276,8 @@ Demo 的 `LuaInject` 兼容旧生成绑定，`ReleaseExercise` 以原有 ToLua �
 
 ## 构建、发布和回滚
 
+多组项目建议从 [JSON 发布配置与 Release Manager](release-manager.md) 开始。该入口从当前版本集选取差异基线，支持复用指定快照。以下单组构建方式继续可用。
+
 输入示例，source 仅存放准备发布的文件，Bundle 可先由 Unity BuildPipeline 构建。output 必须在 source 外面。每次构建使用新的 version。
 
 ```json

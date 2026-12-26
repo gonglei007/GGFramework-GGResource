@@ -1,0 +1,6 @@
+{
+    "name": "GGFramework.GGHotUpdate.Editor.Tests",
+    "references": ["GGFramework.GGHotUpdate", "GGFramework.GGHotUpdate.Editor"],
+    "includePlatforms": ["Editor"],
+    "optionalUnityReferences": ["TestAssemblies"]
+}

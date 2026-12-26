@@ -4,6 +4,7 @@
   "displayName": "GGHotUpdate.Editor",
   "unity": "6000.7",
   "dependencies": {
+    "com.unity.nuget.newtonsoft-json": "3.2.2",
     "com.gonglei.ggframework.gghotupdate": "0.1.0-preview.8"
   }
 }
