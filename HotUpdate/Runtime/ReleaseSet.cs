@@ -141,10 +141,13 @@ namespace GGFramework.GGHotUpdate
             }
         }
 
+        internal void MarkCommitted(ReleaseSelection keep) =>
+            File.Delete(Path.Combine(PathFor(keep.active), ".gg-pending"));
+
         // Only delete directories marked by this version of the installer, never preview.2/3 or user folders.
         internal void Prune(ReleaseSelection keep)
         {
-            File.Delete(Path.Combine(PathFor(keep.active), ".gg-pending"));
+            MarkCommitted(keep);
             foreach (string path in Directory.EnumerateDirectories(root))
             {
                 string id = Path.GetFileName(path);
@@ -204,6 +207,27 @@ namespace GGFramework.GGHotUpdate
             if (!string.IsNullOrEmpty(value.checksum) && value.checksum != value.Checksum())
                 throw new InvalidDataException("Damaged set selection");
             return value;
+        }
+
+        // The exclusive writer owns both records. Preserve the corrupt evidence without
+        // detaching a selector before the replacement has passed full verification.
+        internal void BackupDamagedSelection()
+        {
+            bool damaged = false;
+            foreach (bool backup in new[] { false, true })
+            {
+                try
+                {
+                    if (Read(backup) != null) throw new IOException("Selection has recovered");
+                }
+                catch (InvalidDataException)
+                {
+                    string path = backup ? selection + ".bak" : selection;
+                    File.Copy(path, path + ".damaged", true);
+                    damaged = true;
+                }
+            }
+            if (!damaged) throw new IOException("No confirmed selection damage");
         }
 
         private static void Write(string file, object value)

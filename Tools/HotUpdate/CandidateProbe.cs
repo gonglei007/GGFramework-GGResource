@@ -61,7 +61,7 @@ internal sealed class CandidateProbe : IDisposable
         using var manager = new HotUpdateManager<CandidateProbe>(root, "1.2.3", new[] { "table" },
             (view, _) =>
             {
-                if (view.Version == "v1" && phase == "manager-temporary")
+                if (view.Version == "v1" && (phase == "manager-temporary" || phase == "manager-mixed"))
                     throw new IOException("Temporary v1 read failure");
                 if (view.Version == "v2" && phase != "manager-normal" && phase != "manager-temporary" &&
                     phase != "manager-reopen" && phase != "manager-late-io")
@@ -75,6 +75,51 @@ internal sealed class CandidateProbe : IDisposable
             }, null, policy);
         manager.ClassifyFactoryError = error => error is InvalidOperationException
             ? ReleaseFailureKind.RuntimeInitialization : ReleaseFailureKind.Unknown;
+        if (phase == "manager-unavailable")
+        {
+            if (await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json")) != UpdateStatus.NoUsableRelease ||
+                manager.Active != null) throw new Exception("Expected unavailable status after two failed starts");
+            return;
+        }
+        if (phase == "manager-mixed" || phase == "manager-v3-retry")
+        {
+            if (phase == "manager-mixed")
+            {
+                if (await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json")) != UpdateStatus.Installed ||
+                    !(manager.RecoveryError is AggregateException)) throw new Exception("Expected combined damage and IO");
+            }
+            else if (!await manager.RestoreAsync()) throw new Exception("Missing v3");
+            if (manager.Active.Files.Version != "v3") throw new Exception("Expected v3");
+            Environment.Exit(77);
+        }
+        if (phase == "manager-repair" || phase == "manager-repair-invalid" || phase == "manager-locked")
+        {
+            using var locked = phase == "manager-locked"
+                ? new FileStream(Path.Combine(root, "release-selection.json.bak"), FileMode.Open, FileAccess.Read, FileShare.None)
+                : null;
+            RangeTransport.Fault = _ => throw new Exception("Repair contacted network");
+            if (await manager.RestoreAsync() || manager.CanRepairSelection != (locked == null))
+                throw new Exception("Incorrect repair classification");
+            string grant = File.ReadAllText(Path.Combine(root, "signed.json"));
+            try
+            {
+                if (!await manager.RepairFromBootstrapAsync(root, grant) || phase != "manager-repair" ||
+                    manager.Active.Files.Version != "v1" || manager.CanRepairSelection) throw new Exception("Unexpected repair");
+                manager.ConfirmHealthy();
+            }
+            catch (InvalidDataException) when (phase == "manager-repair-invalid" && manager.Active == null) { }
+            catch (InvalidOperationException) when (phase == "manager-locked" && manager.Active == null) { }
+            return;
+        }
+        if (phase == "manager-held")
+        {
+            if (!await manager.RestoreAsync()) throw new Exception("Expected healthy baseline");
+            var original = manager.Active;
+            if (await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json")) != UpdateStatus.Declined ||
+                !ReferenceEquals(original, manager.Active)) throw new Exception("Hold replaced the VM");
+            manager.ConfirmHealthy();
+            return;
+        }
         if (phase == "manager-stable")
         {
             if (await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json")) != UpdateStatus.Installed ||

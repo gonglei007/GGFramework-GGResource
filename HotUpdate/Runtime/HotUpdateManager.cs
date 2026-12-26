@@ -77,6 +77,10 @@ namespace GGFramework.GGHotUpdate
         // A verified offline runtime can be used even if repairing the selector failed.
         public Exception PersistenceError { get; private set; }
         public bool IsMemoryOnly { get; private set; }
+        // Only an explicit bootstrap repair may replace unreadable, structurally invalid selectors.
+        public bool CanRepairSelection { get; private set; }
+        private readonly System.Collections.Generic.HashSet<string> rejectedPointers =
+            new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         public HotUpdateManager(string root, string clientVersion, string[] groups,
             Func<ReleaseView, CancellationToken, Task<T>> prepare)
@@ -121,6 +125,8 @@ namespace GGFramework.GGHotUpdate
         private ReleaseSelection ReadSelection(out Commit commit)
         {
             RecoveryError = null;
+            CanRepairSelection = false;
+            rejectedPointers.Clear();
             commit = Commit.None;
             try
             {
@@ -138,7 +144,12 @@ namespace GGFramework.GGHotUpdate
                     return backup;
                 }
             }
-            catch (Exception e) when (ReleaseSetStore.IsRecoverable(e)) { RecoveryError ??= e; }
+            catch (Exception e) when (ReleaseSetStore.IsRecoverable(e))
+            {
+                // Either storage failure vetoes destructive repair, even if the other copy is corrupt.
+                if (RecoveryError == null || ReleaseSetStore.IsStorageError(e)) RecoveryError = e;
+            }
+            CanRepairSelection = safety != null && RecoveryError is InvalidDataException;
             return new ReleaseSelection();
         }
 
@@ -161,6 +172,7 @@ namespace GGFramework.GGHotUpdate
             {
                 token.ThrowIfCancellationRequested();
                 RecoveryError = error;
+                RejectDamaged(selection.active, error);
                 if (selection.previous == null) return false;
                 // An IO failure or a policy refusal does not prove the content is damaged.
                 // Leave the durable choice alone and allow retry after the failure clears.
@@ -174,10 +186,17 @@ namespace GGFramework.GGHotUpdate
                 catch (Exception fallback) when (ReleaseSetStore.IsRecoverable(fallback))
                 {
                     token.ThrowIfCancellationRequested();
+                    RejectDamaged(selection.previous, fallback);
                     RecoveryError = new AggregateException(error, fallback);
                     return false;
                 }
             }
+        }
+
+        private void RejectDamaged(ReleasePointer pointer, Exception error)
+        {
+            if (error is InvalidDataException || error is FileNotFoundException || error is DirectoryNotFoundException)
+                rejectedPointers.Add(pointer.id);
         }
 
         private bool Authorized(ReleaseSet release) => release.groups.All(info =>
@@ -202,8 +221,16 @@ namespace GGFramework.GGHotUpdate
 
         // Explicit offline recovery from a host-supplied, read-only package tree.
         // No HTTP request, mutable cache substitution or ordinary unsigned entry.
-        public async Task<bool> InstallBootstrapAsync(string root, string signedGrant,
-            CancellationToken token = default, UpdateOptions options = null)
+        public Task<bool> InstallBootstrapAsync(string root, string signedGrant,
+            CancellationToken token = default, UpdateOptions options = null) =>
+            BootstrapAsync(root, signedGrant, false, token, options);
+
+        public Task<bool> RepairFromBootstrapAsync(string root, string signedGrant,
+            CancellationToken token = default, UpdateOptions options = null) =>
+            BootstrapAsync(root, signedGrant, true, token, options);
+
+        private async Task<bool> BootstrapAsync(string root, string signedGrant, bool repair,
+            CancellationToken token, UpdateOptions options)
         {
             Enter();
             try
@@ -220,7 +247,12 @@ namespace GGFramework.GGHotUpdate
                 var release = safety.Bootstrap(signedGrant);
                 if (!store.Accepts(release) || !Authorized(release)) return false;
                 if (await RestoreCore(token)) return false;
-                var previous = await RetainedPointer(token);
+                if (repair)
+                {
+                    if (!CanRepairSelection) throw new InvalidOperationException("Selector repair is not applicable");
+                    await Task.Run(store.BackupDamagedSelection, token);
+                }
+                var previous = repair ? null : await RetainedPointer(token);
                 var next = new ReleasePointer { id = Guid.NewGuid().ToString("N") };
                 string dir = store.PathFor(next);
                 using var session = new ReleaseDownload(store.Root, null, o, token);
@@ -231,6 +263,7 @@ namespace GGFramework.GGHotUpdate
                     await Task.Run(() => store.Save(next, new ReleaseCatalog
                         { release = release, contents = contents, proof = signedGrant }), token);
                     await Activate(next, previous, Commit.Required, token);
+                    if (repair) Report("selection-repaired", release.version);
                     Report("bootstrap", release.version);
                     return true;
                 }
@@ -311,9 +344,28 @@ namespace GGFramework.GGHotUpdate
                     if (!eligible || (safety.Blocked(release.version) && stable != null && Active == null))
                     {
                         Report("held", release.version, eligible ? "quarantined" : "rollout");
-                        if (Active != null || stable == null) return UpdateStatus.Declined;
+                        if (Active != null)
+                        {
+                            // Holding a cohort must not strand it on an expired proof. No VM
+                            // change, pointer promotion or implicit group upgrade on this path.
+                            if (stable?.version == Active.Files.Version)
+                            {
+                                var held = await Task.Run(() => Verify(selection.active, token), token);
+                                if (JsonUtility.ToJson(held.release) == JsonUtility.ToJson(stable) && Authorized(stable))
+                                    await Renew(held, json, token);
+                            }
+                            return UpdateStatus.Declined;
+                        }
+                        if (stable == null) return UpdateStatus.Declined;
                         release = stable;
                         Report("stable", release.version, "no-local-runtime");
+                    }
+                    // Only reached after a valid, durable online decision. An invalid signature,
+                    // stale grant or failed journal write can never signal safe fallback.
+                    if (Active == null && safety.Blocked(release.version))
+                    {
+                        Report("unavailable", release.version, "blocked");
+                        return UpdateStatus.NoUsableRelease;
                     }
                     safety.Check(release.version);
                 }
@@ -353,17 +405,8 @@ namespace GGFramework.GGHotUpdate
                                 throw;
                             }
                         }
-                        if (safety != null && local.proof != json)
-                        {
-                            // Grant renewal is independent of the immutable catalog and selector.
-                            // Verify the replacement against the installed manifests before publishing.
-                            local.proof = json;
-                            safety.VerifySaved(local);
-                            string sidecar = Path.Combine(store.PathFor(selection.active), ".grant");
-                            await Task.Run(() => ReleaseSetStore.Replace(sidecar, json, token), token);
-                            Report("renewed", release.version);
-                        }
-                        Report("current", release.version);
+                        if (safety != null) await Renew(local, json, token);
+                    Report("current", release.version);
                         return UpdateStatus.Current;
                     }
                 }
@@ -419,6 +462,16 @@ namespace GGFramework.GGHotUpdate
             }
         }
 
+        private async Task Renew(ReleaseCatalog local, string json, CancellationToken token)
+        {
+            if (local.proof == json) return;
+            local.proof = json;
+            safety.VerifySaved(local);
+            string sidecar = Path.Combine(store.PathFor(selection.active), ".grant");
+            await Task.Run(() => ReleaseSetStore.Replace(sidecar, json, token), token);
+            Report("renewed", local.release.version);
+        }
+
         // Resolve persisted health independently of whether a VM could be opened this time.
         // Unknown storage failures abort replacement instead of pruning the only rescue copy.
         private async Task<ReleasePointer> RetainedPointer(CancellationToken token)
@@ -428,7 +481,7 @@ namespace GGFramework.GGHotUpdate
                 throw new IOException("Cannot establish rollback selection", RecoveryError);
             foreach (var pointer in new[] { selection.active, selection.previous })
             {
-                if (pointer == null) continue;
+                if (pointer == null || rejectedPointers.Contains(pointer.id)) continue;
                 try
                 {
                     var data = await Task.Run(() => store.ReadCatalog(pointer), token);
@@ -534,6 +587,7 @@ namespace GGFramework.GGHotUpdate
             }
             IsMemoryOnly = memoryOnly;
             selection = pointers;
+            CanRepairSelection = false;
             Active = candidate;
             if (!ReferenceEquals(candidate, old)) Close(old?.Runtime);
             if (!IsMemoryOnly)
@@ -544,7 +598,17 @@ namespace GGFramework.GGHotUpdate
             // A previous commit may have stopped between the primary rename and pruning.
             if (!IsMemoryOnly && PersistenceError == null)
             {
-                try { await Task.Run(() => store.Prune(selection)); }
+                // Do not remove retired installations based on an unconfirmed candidate.
+                // A later fully verified restore of a confirmed release completes cleanup.
+                bool defer = safety != null && !safety.Healthy(candidate.Files.Version);
+                try
+                {
+                    await Task.Run(() =>
+                    {
+                        if (defer) store.MarkCommitted(selection);
+                        else store.Prune(selection);
+                    });
+                }
                 catch (Exception e) { LastCleanupError = e; }
             }
         }

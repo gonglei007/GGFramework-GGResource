@@ -10,7 +10,7 @@ using Snapshot = GGFramework.GGResource.Versioning.BundleVersionStore<GGFramewor
 
 namespace GGFramework.GGHotUpdate
 {
-    public enum UpdateStatus { Installed, Current, Incompatible, Declined, Prepared }
+    public enum UpdateStatus { Installed, Current, Incompatible, Declined, Prepared, NoUsableRelease }
 
     public sealed class UpdateResult
     {

@@ -210,6 +210,97 @@ class ProcessRecoveryTests(unittest.TestCase):
         self.manager("offline")
         self.assertEqual(json.loads((self.root / "release-safety.json").read_bytes())["healthy"], "v1")
 
+    def package(self, key):
+        self.publish(key, "v1", 1)
+        folder = self.root / "table/v1"
+        folder.mkdir(parents=True)
+        for name in ["files.txt", "x"]:
+            shutil.copyfile(self.root / name, folder / name)
+        return (self.root / "signed.json").read_bytes()
+
+    def test_quarantine_without_active_can_use_trusted_package(self):
+        _, key = self.create_policy()
+        grant = self.package(key)
+        self.publish(key, "v2", 2)
+        for _ in range(2):
+            self.manager("crash", 77)
+        self.manager("unavailable")
+        (self.root / "signed.json").write_bytes(grant)
+        self.manager("package-valid")
+        self.manager("offline")
+        state = json.loads((self.root / "release-safety.json").read_bytes())
+        self.assertEqual(state["sequence"], 2)
+        self.assertIn("v2", state["denied"])
+
+    def test_paused_stable_renewal_preserves_selection_and_survives_new_floor(self):
+        openssl, key = self.create_policy()
+        grant = self.package(key)
+        self.manager("initial")
+        selector = self.root / "release-selection.json"
+        before = selector.read_bytes()
+        stable = json.loads(base64.b64decode(json.loads(grant)["payload"]))["release"]
+        renewed = sign_set(dict(stable, version="v2"), stable=stable, key=key, key_id="demo", channel="qa",
+                           platform="test", sequence=2, expires=int(time.time())+7200, revoked=["old"],
+                           rollout=0, openssl=openssl)
+        (self.root / "signed.json").write_bytes(renewed)
+        self.manager("held")
+        self.assertEqual(before, selector.read_bytes())
+        proof = self.root / json.loads(before)["active"]["id"] / ".grant"
+        self.assertEqual(json.loads(proof.read_bytes()), json.loads(renewed))
+        keys = self.root / "keys.json"
+        keys.write_text(json.dumps(dict(json.loads(keys.read_bytes()), minimumSequence=2)))
+        self.manager("offline")
+
+    def test_retired_installation_survives_until_confirmed_restore(self):
+        _, key = self.create_policy()
+        selector = self.root / "release-selection.json"
+        for n in [1, 2, 3]:
+            self.publish(key, "v" + str(n), n)
+            self.manager("normal")
+            if n == 1:
+                original = self.root / json.loads(selector.read_bytes())["active"]["id"]
+        self.assertTrue(original.is_dir())
+        self.manager("offline")
+        self.assertFalse(original.exists())
+
+    def test_only_temporarily_unavailable_healthy_candidate_survives(self):
+        _, key = self.create_policy()
+        self.publish(key, "v1", 1)
+        self.manager("initial")
+        self.publish(key, "v2", 2)
+        self.manager("normal")
+        selector = self.root / "release-selection.json"
+        pair = json.loads(selector.read_bytes())
+        (self.root / pair["active"]["id"] / "table/x").write_bytes(b"zz")
+        self.publish(key, "v3", 3)
+        self.manager("mixed", 77)
+        self.assertEqual(json.loads(selector.read_bytes())["previous"], pair["previous"])
+        self.manager("v3-retry", 77)
+        self.manager("offline")
+        self.assertEqual(json.loads(selector.read_bytes())["active"], pair["previous"])
+
+    def test_explicit_repair_rechecks_package_and_keeps_withdrawals(self):
+        _, key = self.create_policy()
+        grant = self.package(key)
+        self.manager("initial")
+        self.publish(key, "v2", 2)
+        self.manager("normal")
+        files = [self.root / n for n in ("release-selection.json", "release-selection.json.bak")]
+        for f in files:
+            f.write_text("{}")
+        (self.root / "signed.json").write_bytes(grant)
+        self.manager("locked")
+        (self.root / "table/v1/x").write_bytes(b"zz")
+        self.manager("repair-invalid")
+        self.assertTrue(all(f.read_text() == "{}" for f in files))
+        (self.root / "table/v1/x").write_bytes(b"v1")
+        self.manager("repair")
+        self.manager("offline")
+        self.assertTrue(all(Path(str(f) + ".damaged").read_text() == "{}" for f in files))
+        state = json.loads((self.root / "release-safety.json").read_bytes())
+        self.assertEqual(state["sequence"], 2)
+        self.assertIn("old", state["denied"])
+
     def test_package_integrity_online_gate_and_no_network(self):
         _, key = self.create_policy()
         self.publish(key, "v1", 1)

@@ -1,6 +1,45 @@
 # 受保护热更新接入与值班手册
 
-当前预发布版为 GGHotUpdate 和 GGHotUpdate.Editor 0.1.0-preview.9。传输层仍是 Transport 0.1.0-preview.6。示例面向配置表、AssetBundle 和 Lua 组成的完整版本集。
+GGHotUpdate 和 GGHotUpdate.Editor 的[预发布版本](hot-update.md#upm-安装与版本兼容)均为 0.1.0-preview.10。传输层仍是 Transport 0.1.0-preview.6。示例面向配置表、AssetBundle 和 Lua 组成的完整版本集。
+
+## preview.10 故障处置
+
+### 从隔离状态启动
+
+当版本被本机隔离或列入已知撤回集合时，即使它再次出现在签名授权中也不能运行。全量发布也建议提供独立的稳定版。若已经取得合法授权但没有可用历史版本或稳定版，受保护管理器可返回 `NoUsableRelease`，同时报告 `unavailable`。既有可用 Active 时仍保持原有拒绝语义。首装命中灰度、候选尚未达到隔离阈值时，工厂异常仍按原规则计数。
+
+以下示例只处理获得可信决定后的恢复。网络失败的离线路径仍要受 `requireOnline`、宿主回退开关、用户取消和持久化错误约束。不要把未验签、过期、序号冲突或密钥不匹配的响应当作救援许可。
+
+```csharp
+var status = await manager.UpdateAsync(endpoint, options, token);
+if (status == UpdateStatus.NoUsableRelease && allowFallback &&
+    manager.Active == null && manager.PersistenceError == null)
+{
+    if (manager.CanRepairSelection)
+        await manager.RepairFromBootstrapAsync(packageRoot, fullGrant, token, options);
+    else
+        await manager.InstallBootstrapAsync(packageRoot, fullGrant, token, options);
+}
+// Active 仍为空时停止业务启动，提供重试或重装引导。
+// 只有完成业务交接后才调用 ConfirmHealthy()。
+```
+
+### 恢复矩阵
+
+| 观测 | 操作及验收 |
+| --- | --- |
+| 0% 或未命中灰度，当前版本等于 stable | 复验内容、签名和完整描述，原子更新 .grant。选择指针及 VM 不变，收到 renewed。提升 minimumSequence 至本次授权序号后，允许离线的客户端仍可恢复 |
+| v2 内容已损坏，v1 本次工厂遇到临时 I/O | 排除已证实损坏的指针。安装 v3 时保留历史健康 v1，连续两次启动未确认后复验 v1 |
+| 主备选择均不可用且至少一份结构损坏 | 先调用 RestoreAsync 或处理更新失败。只有 CanRepairSelection 为真才使用 RepairFromBootstrapAsync。复读两份记录，在原路径附加 .damaged 保存副本，随后按常规验签、验证完整内容、准备 VM 和原子提交。副本按名称覆盖保存最近一次现场 |
+| 主备中存在可用记录 | 普通恢复。如有临时故障，等待主存储恢复，不主动重建选择 |
+| 任一选择记录锁定或无访问权限 | 不授权修复，等存储恢复后再试。下载和普通安装不能强制覆盖未知指针 |
+| 安全日志缺失、校验失败或撤回意图冲突 | 停止受保护启动，保留现场并走人工修复流程。禁止清空安全状态或扫描目录选取未知版本 |
+
+仍需授权有效、未撤回且策略允许的完整基线。包内安装不使用网络。异常时保留原选择，提交后检查 PersistenceError 和备份状态。新候选在首次确认前只清除提交标记，退役目录推迟到后续成功复验已确认版本时清理。连续升级需额外预留空间。清理故障观察 LastCleanupError。主备记录之外不增加可激活的回退版本数。
+
+### Lua 业务验收
+
+宿主必须在 prepare 内隔离候选。Demo 的原生预算适配器覆盖 Windows x64 与 Android ARM64 的 Reward 示例，关闭 JIT，约束初始化、函数探测和调用。超限或返回值不合法时释放候选并抛出 InvalidDataException。其他宿主需为各自虚拟机、原生扩展和业务输出配置独立策略。下载超时仅约束传输和准备阶段，不能替代脚本执行预算。
 
 ## preview.9 稳定版分流与上线验收
 
@@ -79,7 +118,7 @@ if (allowFallback && manager.Active == null && manager.PersistenceError == null)
 | --- | --- | --- |
 | release-safety.json | 保存版本失败次数、当前尝试、最近确认的版本及上一健康标识 | 校验失败时停止受保护恢复，进入修复流程 |
 | release-safety.json.withdrawal | 新增撤回项时先写完整的下一份安全状态，主日志提交后移除 | 进程重开在加载运行时前重放。与主日志冲突则拒绝启动 |
-| release-selection.json 与 .bak | 指向当前安装和一个回退目标 | 候选未确认时，保留可用的已确认回退副本。两个指针都不可用时转入包内救援 |
+| release-selection.json 与 .bak | 指向当前安装和一个回退目标 | 候选未确认时，保留可用的已确认回退副本。两个指针都不可用时按上方矩阵区分损坏与临时故障 |
 | 安装目录内 .grant | 仅在同一版本集续签时写入，保留原 .catalog 和指针摘要 | 每次恢复验证签名、范围、撤回和各组清单。无效的续签不能退回更早的授权 |
 
 ### 计数和业务确认
