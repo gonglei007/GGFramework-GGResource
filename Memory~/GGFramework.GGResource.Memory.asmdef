@@ -1,0 +1,8 @@
+{
+  "name": "GGFramework.GGResource.Memory",
+  "references": [
+    "GGFramework.GGResource.Groups",
+    "GGFramework.Core.Memory",
+    "GGFramework.Core.Runtime"
+  ]
+}

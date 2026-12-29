@@ -1,0 +1,10 @@
+{
+  "name": "com.gonglei.ggframework.ggresource.memory",
+  "version": "0.1.0",
+  "displayName": "GGFramework GGResource Memory",
+  "unity": "6000.3",
+  "dependencies": {
+    "com.gonglei.ggframework.ggresource.groups": "0.1.0-preview.5",
+    "com.gonglei.ggframework.core.memory": "0.1.0"
+  }
+}
