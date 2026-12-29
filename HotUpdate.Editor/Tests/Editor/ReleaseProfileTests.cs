@@ -81,6 +81,49 @@ namespace GGFramework.GGHotUpdate.Editor.Tests
             Assert.AreEqual("v3", ReleasePublisher.NextVersion(profile));
         }
 
+#if UNITY_EDITOR_WIN
+        [Test]
+        public void PublishSetSurvivesBriefReaderAndRejectsStalePlan()
+        {
+            Publish();
+            profile.version = rule.version = "v2";
+            var pending = ReleasePublisher.Preview(profile);
+            var groups = new System.Collections.Generic.Dictionary<string, string> { ["table"] = "v1" };
+            var reader = File.Open(current, FileMode.Open, FileAccess.Read, FileShare.Read);
+            // Release the real Windows handle while the publisher still owns its writer lock.
+            var release = new System.Threading.Thread(() => {
+                System.Threading.Thread.Sleep(300);
+                reader.Dispose();
+            });
+            release.Start();
+            string descriptor;
+            try { descriptor = ReleasePublisher.PublishSet(output, "other", groups); }
+            finally { release.Join(); }
+            Assert.AreEqual(File.ReadAllText(descriptor), File.ReadAllText(current));
+            Assert.Throws<InvalidOperationException>(() => ReleasePublisher.PublishProfile(profile, pending));
+            Assert.IsEmpty(Directory.GetFiles(output + "/release-sets").Where(path =>
+                Path.GetFileName(path).StartsWith("current.json.", StringComparison.Ordinal)));
+        }
+
+        [Test]
+        public void PersistentReaderKeepsOldPointerAndSnapshotCanBeSelectedLater()
+        {
+            Publish();
+            string old = File.ReadAllText(current);
+            var groups = new System.Collections.Generic.Dictionary<string, string> { ["table"] = "v1" };
+            using (File.Open(current, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var failure = Assert.Throws<IOException>(() => ReleasePublisher.PublishSet(output, "other", groups));
+                TestContext.Out.WriteLine("Replace HResult 0x" + failure.HResult.ToString("X8"));
+                Assert.AreEqual(old, File.ReadAllText(current));
+            }
+            Assert.IsEmpty(Directory.GetFiles(output + "/release-sets").Where(path =>
+                Path.GetFileName(path).StartsWith("current.json.", StringComparison.Ordinal)));
+            ReleasePublisher.RollbackSet(output, "other");
+            Assert.AreEqual(File.ReadAllText(output + "/release-sets/other.json"), File.ReadAllText(current));
+        }
+#endif
+
         [Test]
         public void StaleApprovalNeverSwitchesCurrent()
         {

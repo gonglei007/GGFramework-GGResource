@@ -244,15 +244,37 @@ namespace GGFramework.GGHotUpdate.Editor
             ReplaceCurrent(root, json);
         }
 
+        private static bool IsReaderConflict(IOException error)
+        {
+            // Windows sharing/lock violations and ERROR_UNABLE_TO_REMOVE_REPLACED.
+            return error.HResult == unchecked((int)0x80070020) ||
+                   error.HResult == unchecked((int)0x80070021) ||
+                   error.HResult == unchecked((int)0x80070497);
+        }
+
         private static void ReplaceCurrent(string root, string json)
         {
             string current = Path.Combine(root, "current.json");
             string next = current + "." + Guid.NewGuid().ToString("N");
-            File.WriteAllText(next, json);
             try
             {
-                if (File.Exists(current)) File.Replace(next, current, null);
-                else File.Move(next, current);
+                File.WriteAllText(next, json);
+                if (!File.Exists(current))
+                {
+                    File.Move(next, current);
+                    return;
+                }
+
+                // The publisher owns .publish. Retry only the pointer swap, never the build or approval.
+                for (int attempt = 0; ; attempt++)
+                {
+                    try { File.Replace(next, current, null); return; }
+                    catch (IOException error) when (attempt < 4 && IsReaderConflict(error) &&
+                        File.Exists(next) && File.Exists(current))
+                    {
+                        System.Threading.Thread.Sleep(100 << attempt);
+                    }
+                }
             }
             finally { if (File.Exists(next)) File.Delete(next); }
         }
