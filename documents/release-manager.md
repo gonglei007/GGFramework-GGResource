@@ -1,5 +1,7 @@
 # JSON 发布配置与 Release Manager
 
+[preview.11 的运行时选择与发布配置](runtime-adapters.md)。旧配置保留原行为。
+
 请同时安装 GGResource 的 [HotUpdate.Editor 和运行时 preview.10](hot-update.md#upm-安装与版本兼容)。旧的 `hotupdate-editor-v0.1.0-preview.8` 标签没有这个窗口。编辑器包增加 Unity Newtonsoft JSON 3.2.2 依赖，运行时协议和旧单组 `ReleasePublisher.Build -ggRelease` 入口保持不变。
 
 ## 第一次发布

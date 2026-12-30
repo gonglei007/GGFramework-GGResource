@@ -11,12 +11,26 @@ import time
 import unittest
 from http.server import HTTPServer
 
-from publish import Origin, deploy, publish_protected, validate_targets
+from publish import Origin, deploy, publish_protected, validate_targets, grant_data
 from verify_origin import Handler
 from check_edge import verify
 
 
 class ProtectedTests(unittest.TestCase):
+    def test_runtime_contract_rejects_mixed_stable_and_unsafe_policy(self):
+        candidate = dict(version="new", runtime="HybridCLR", host="win-a", activation="NextLaunch",
+                         groups=[dict(group="code", enableClientVersions=["1.2.*"])])
+        validate_targets(candidate, ["1.2.3"], ["code"])
+        with self.assertRaises(ValueError):
+            validate_targets(dict(candidate, activation="Immediate"))
+        with self.assertRaises(ValueError):
+            validate_targets(dict(candidate, host=""))
+        for delta in [dict(host="win-b"), dict(runtime="None"), dict(activation="RestartRequired")]:
+            with self.assertRaisesRegex(ValueError, "same player"):
+                grant_data(candidate, key_id="demo", channel="qa", platform="win", sequence=1,
+                           expires=int(time.time()) + 1200, revoked=[], rollout=10,
+                           stable=dict(candidate, version="old", **delta))
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)

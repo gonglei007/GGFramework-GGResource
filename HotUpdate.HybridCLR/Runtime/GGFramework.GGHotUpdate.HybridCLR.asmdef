@@ -1,0 +1,7 @@
+{
+  "name": "GGFramework.GGHotUpdate.HybridCLR",
+  "references": [
+    "GGFramework.GGHotUpdate",
+    "HybridCLR.Runtime"
+  ]
+}

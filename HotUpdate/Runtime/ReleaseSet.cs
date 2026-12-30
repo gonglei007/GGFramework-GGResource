@@ -16,6 +16,7 @@ namespace GGFramework.GGHotUpdate
     {
         public string version;
         public ReleaseInfo[] groups;
+        public string runtime, host, activation;
 
         public static string Identifier(string name)
         {
@@ -27,6 +28,7 @@ namespace GGFramework.GGHotUpdate
         public void Validate()
         {
             Identifier(version);
+            RuntimeBinding.Validate(runtime, host, activation);
             if (groups == null || groups.Length == 0) throw new InvalidDataException("Empty release set");
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var g in groups)
@@ -75,13 +77,15 @@ namespace GGFramework.GGHotUpdate
     [Serializable]
     internal sealed class ReleaseSelection
     {
-        public ReleasePointer active, previous;
+        public ReleasePointer active, previous, queued;
+        public string queuedBy;
         public string checksum;
 
         // Detect a damaged but still syntactically valid pointer. This is not publisher authentication.
         internal string Checksum()
         {
             string text = $"{active.id}:{active.digest}:{previous?.id}:{previous?.digest}";
+            if (queued != null) text += $":{queued.id}:{queued.digest}:{queuedBy}";
             using var sha = SHA256.Create();
             return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(text)));
         }
@@ -124,6 +128,7 @@ namespace GGFramework.GGHotUpdate
             var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var record in new[] { current, Read(false), Read(true) })
             {
+                if (record?.queued != null) keep.Add(record.queued.id);
                 if (record?.active != null) keep.Add(record.active.id);
                 if (record?.previous != null) keep.Add(record.previous.id);
             }
@@ -151,7 +156,7 @@ namespace GGFramework.GGHotUpdate
             foreach (string path in Directory.EnumerateDirectories(root))
             {
                 string id = Path.GetFileName(path);
-                if (!Guid.TryParseExact(id, "N", out _) || id == keep.active.id || id == keep.previous?.id ||
+                if (!Guid.TryParseExact(id, "N", out _) || id == keep.queued?.id || id == keep.active.id || id == keep.previous?.id ||
                     (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) continue;
                 string marker = Path.Combine(path, ".gg-owned");
                 if (File.Exists(marker) && File.ReadAllText(marker) == id) Directory.Delete(path, true);
@@ -203,6 +208,10 @@ namespace GGFramework.GGHotUpdate
             if (string.IsNullOrEmpty(value.previous?.id)) value.previous = null;
             else if (!Valid(value.previous) || value.previous.id == value.active.id)
                 throw new InvalidDataException("Invalid previous selection");
+            if (string.IsNullOrEmpty(value.queued?.id)) value.queued = null;
+            else if (!Valid(value.queued) || value.queued.id == value.active.id ||
+                !Guid.TryParseExact(value.queuedBy, "N", out _) || string.IsNullOrEmpty(value.checksum))
+                throw new InvalidDataException("Invalid queued selection");
             // preview.2 wrote the same pointers without a checksum.
             if (!string.IsNullOrEmpty(value.checksum) && value.checksum != value.Checksum())
                 throw new InvalidDataException("Damaged set selection");

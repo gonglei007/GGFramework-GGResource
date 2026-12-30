@@ -121,6 +121,31 @@ namespace GGFramework.GGHotUpdate.Editor
             scroll = EditorGUILayout.BeginScrollView(scroll);
             EditorGUILayout.LabelField(string.IsNullOrEmpty(file) ? "新建配置" : file, EditorStyles.miniLabel);
             EditorGUI.BeginChangeCheck();
+            var modes = new[] { "", "None", "ToLua", "HybridCLR" };
+            var choice = System.Array.IndexOf(modes, profile.runtime ?? "");
+            var index = EditorGUILayout.Popup("代码运行时", choice < 0 ? 4 : choice,
+                new[] { "兼容旧配置", "纯资源", "ToLua", "HybridCLR", "自定义" });
+            if (index == 4) profile.runtime = EditorGUILayout.TextField("适配器 ID", choice < 0 ? profile.runtime : "Custom");
+            else profile.runtime = modes[index];
+            if (index == 0) profile.host = profile.activation = "";
+            else
+            {
+                profile.host = EditorGUILayout.TextField("主包兼容 ID", profile.host);
+                if (!System.Enum.TryParse(profile.activation, out ActivationMode mode) ||
+                    (index == 3 && mode == ActivationMode.Immediate))
+                    mode = index == 3 ? ActivationMode.NextLaunch : ActivationMode.Immediate;
+                profile.activation = EditorGUILayout.EnumPopup("整套激活策略", mode).ToString();
+                if (index == 3)
+                {
+                    EditorGUILayout.HelpBox("主包使用 IL2CPP。按目标平台编译后将 DLL 作为 code/*.dll.bytes 发布。", MessageType.Info);
+                    using (new EditorGUI.DisabledScope(!System.AppDomain.CurrentDomain.GetAssemblies()
+                        .Any(asm => asm.GetName().Name == "HybridCLR.Editor")))
+                    {
+                        if (GUILayout.Button("生成 HybridCLR 桥接与 AOT 文件"))
+                            EditorApplication.ExecuteMenuItem("HybridCLR/Generate/All");
+                    }
+                }
+            }
             profile.output = EditorGUILayout.TextField("输出目录（工程相对）", profile.output);
             profile.version = EditorGUILayout.TextField("版本集", profile.version);
             EditorGUILayout.HelpBox("路径使用 /。多项用英文逗号分隔，**/ 匹配任意层目录。排除规则优先，自动忽略 .meta。", MessageType.None);

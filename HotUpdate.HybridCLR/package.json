@@ -1,0 +1,10 @@
+{
+  "name": "com.gonglei.ggframework.gghotupdate.hybridclr",
+  "displayName": "GGHotUpdate HybridCLR",
+  "version": "0.1.0-preview.11",
+  "unity": "6000.7",
+  "dependencies": {
+    "com.gonglei.ggframework.gghotupdate": "0.1.0-preview.11",
+    "com.code-philosophy.hybridclr": "10.0.0"
+  }
+}

@@ -166,7 +166,7 @@ namespace GGFramework.GGHotUpdate.Editor
             return PublishSetLocked(output, version, groups);
         }
 
-        private static string PublishSetLocked(string output, string version, IReadOnlyDictionary<string, string> groups)
+        private static string PublishSetLocked(string output, string version, IReadOnlyDictionary<string, string> groups, ReleaseProfile profile = null)
         {
             string root = Path.Combine(output, "release-sets");
             if (string.Equals(version, "current", StringComparison.OrdinalIgnoreCase) ||
@@ -184,7 +184,8 @@ namespace GGFramework.GGHotUpdate.Editor
                         ? url : "../" + group + "/" + url).ToArray();
                 return info;
             }).ToArray();
-            var release = new ReleaseSet { version = version, groups = entries };
+            var release = new ReleaseSet { version = version, groups = entries,
+                runtime = profile?.runtime, host = profile?.host, activation = profile?.activation };
             release.Validate();
             ValidateCompatibility(release);
             string descriptor = JsonUtility.ToJson(release, true);

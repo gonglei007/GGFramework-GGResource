@@ -133,8 +133,21 @@ def normalized_group(info):
     return result
 
 
+def runtime_contract(release):
+    return tuple(release.get(k) or "" for k in ("runtime", "host", "activation"))
+
+
 def validate_targets(release, clients=(), groups=()):
     """Reject an unusable set before contacting an origin."""
+    runtime, host, activation = runtime_contract(release)
+    if runtime or host or activation:
+        segment(runtime)
+        segment(host)
+        if activation not in ("Immediate", "NextLaunch", "RestartRequired") or (
+                runtime == "HybridCLR" and activation == "Immediate"):
+            raise ValueError("Incompatible activation policy")
+        if runtime == "HybridCLR" and not any(g["group"] == "code" for g in release["groups"]):
+            raise ValueError("Missing HybridCLR code group")
     if groups and set(groups) != {g["group"] for g in release["groups"]}:
         raise ValueError("Required groups differ from the release")
     possible = {("*", "*", "*")}
@@ -166,6 +179,8 @@ def grant_data(release, *, key_id, channel, platform, sequence, expires, revoked
     grant = dict(keyId=key_id, channel=channel, platform=platform, sequence=sequence,
                  expiresUtc=expires, revoked=sorted(revoked), rollout=rollout, release=release)
     if stable is not None:
+        if runtime_contract(stable) != runtime_contract(release):
+            raise ValueError("Stable release requires the same player and runtime")
         if stable["version"] == release["version"] or stable["version"] in revoked:
             raise ValueError("Stable version must be distinct and not withdrawn")
         grant["stable"] = stable

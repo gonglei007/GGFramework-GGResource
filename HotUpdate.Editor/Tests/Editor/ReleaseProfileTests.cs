@@ -38,6 +38,45 @@ namespace GGFramework.GGHotUpdate.Editor.Tests
 
         private string Publish() => ReleasePublisher.PublishProfile(profile, ReleasePublisher.Preview(profile));
 
+        [TestCase("Immediate")]
+        [TestCase("NextLaunch")]
+        [TestCase("RestartRequired")]
+        public void RuntimeContractSurvivesPublisher(string mode)
+        {
+            profile.runtime = "None";
+            profile.host = "android-build-42";
+            profile.activation = mode;
+            var descriptor = JsonUtility.FromJson<ReleaseSet>(File.ReadAllText(Publish()));
+            Assert.AreEqual(profile.runtime, descriptor.runtime);
+            Assert.AreEqual(profile.host, descriptor.host);
+            Assert.AreEqual(mode, descriptor.activation);
+        }
+
+        [TestCase("None", "", "Immediate")]
+        [TestCase("None", "player", "unknown")]
+        [TestCase("HybridCLR", "player", "Immediate")]
+        [TestCase("HybridCLR", "player", "NextLaunch")]
+        [TestCase("ToLua", "player", "Immediate")]
+        public void RejectIncompleteOrUnsupportedBinding(string runtime, string host, string mode)
+        {
+            profile.runtime = runtime;
+            profile.host = host;
+            profile.activation = mode;
+            Assert.Throws<InvalidDataException>(() => ReleasePublisher.Preview(profile));
+            Assert.IsFalse(File.Exists(current));
+        }
+
+        [Test]
+        public void AssetsOnlyRejectsExecutableFiles()
+        {
+            profile.runtime = "None";
+            profile.host = "player";
+            profile.activation = "Immediate";
+            File.WriteAllText(source + "/Reward.lua", "return 1");
+            rule.include = new[] { "**/*" };
+            Assert.Throws<InvalidDataException>(() => ReleasePublisher.Preview(profile));
+        }
+
         [Test]
         public void RoundTripAndReadOnlyPreview()
         {

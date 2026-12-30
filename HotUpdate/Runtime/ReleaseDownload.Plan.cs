@@ -214,11 +214,21 @@ namespace GGFramework.GGHotUpdate
             return result;
         }
 
+#if UNITY_STANDALONE_WIN && ENABLE_IL2CPP && !UNITY_EDITOR
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceExW",
+            ExactSpelling = true, SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern bool DiskSpace(string path, out ulong available, out ulong total, out ulong free);
+#endif
         private static long FreeBytes(string path)
         {
 #if UNITY_ANDROID && !UNITY_EDITOR
             using var stat = new UnityEngine.AndroidJavaObject("android.os.StatFs", path);
             return stat.Call<long>("getAvailableBytes");
+#elif UNITY_STANDALONE_WIN && ENABLE_IL2CPP && !UNITY_EDITOR
+            // DriveInfo constructs a drive via GetDriveFormat, unsupported in Unity IL2CPP.
+            if (!DiskSpace(path, out var available, out _, out _))
+                throw new IOException("Cannot determine disk capacity: " + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+            return (long)Math.Min(available, (ulong)long.MaxValue);
 #else
             return new DriveInfo(Path.GetPathRoot(path)).AvailableFreeSpace;
 #endif

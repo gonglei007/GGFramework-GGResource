@@ -52,6 +52,38 @@ internal sealed class CandidateProbe : IDisposable
     internal static async Task Run(string root, string phase)
     {
         RangeTransport.Source = root;
+        if (phase.StartsWith("manager-next-"))
+        {
+            var settings = JsonUtility.FromJson<ReleaseProtection>(File.ReadAllText(Path.Combine(root, "keys.json")));
+            string action = phase.Substring("manager-next-".Length);
+            var binding = new ResourcesOnly("matrix", ActivationMode.NextLaunch);
+            int calls = 0;
+            using var delayed = new HotUpdateManager<CandidateProbe>(root, "1.2.3", new[] { "table" },
+                (files, _) =>
+                {
+                    calls++;
+                    if (action == "reject" && files.Version == "v2") throw new InvalidDataException("bad table");
+                    return Task.FromResult(new CandidateProbe());
+                }, null, settings, null, binding);
+            var url = new Uri("https://fixture.invalid/signed.json");
+            if (action == "install" || action == "queue" || action == "mismatch")
+            {
+                var status = await delayed.UpdateAsync(url);
+                var expected = action == "install" ? UpdateStatus.Installed :
+                    action == "queue" ? UpdateStatus.NextLaunch : UpdateStatus.Incompatible;
+                if (status != expected || calls != 1 || delayed.HasQueuedRelease != (action == "queue"))
+                    throw new Exception($"Unexpected {status} / {calls}");
+            }
+            else if (!await delayed.RestoreAsync()) throw new Exception("Not restored: " + delayed.RecoveryError);
+            var version = action == "back" ? "v2" : "v1";
+            if (delayed.Active.Files.Version != version ||
+                File.ReadAllText(Path.Combine(delayed.Active.Files.DirectoryFor("table"), "x")) != version)
+                throw new Exception("Mixed release");
+            delayed.ConfirmHealthy();
+            if (action == "back" && (await delayed.QueueRollbackAsync() != UpdateStatus.NextLaunch ||
+                delayed.Active.Files.Version != "v2")) throw new Exception("Rollback was not deferred");
+            return;
+        }
         if (phase.StartsWith("manager-route-"))
         {
             await VerifyRoute(root, phase.Substring("manager-route-".Length));

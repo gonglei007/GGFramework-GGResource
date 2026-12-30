@@ -1,0 +1,7 @@
+{
+  "name": "GGFramework.GGHotUpdate.ToLua",
+  "references": [
+    "GGFramework.GGHotUpdate",
+    "GGFramework.GGLua"
+  ]
+}

@@ -70,17 +70,45 @@ class ProcessRecoveryTests(unittest.TestCase):
             result = subprocess.run(["dotnet", self.exe, self.root, "protected-" + phase, "unused"], timeout=20)
             self.assertEqual(result.returncode, expected)
 
-    def publish(self, key, version, sequence, key_id="demo"):
+    def publish(self, key, version, sequence, key_id="demo", **contract):
         body = version.encode()
         listing = f"x|{hashlib.sha256(body).hexdigest()}|{len(body)}\n".encode()
         (self.root / "x").write_bytes(body)
         (self.root / "files.txt").write_bytes(listing)
         group = dict(group="table", version=version, plistName="files.txt", dataUrlList=["./"],
                      enableClientVersions=["1.*.*"], manifestSha256=hashlib.sha256(listing).hexdigest())
-        grant = sign_set(dict(version=version, groups=[group]), key=key, key_id=key_id,
+        grant = sign_set(dict(version=version, groups=[group], **contract), key=key, key_id=key_id,
                          channel="qa", platform="test", sequence=sequence,
                          expires=int(time.time()) + 3600, revoked=["old"], rollout=100, openssl=shutil.which("openssl"))
         (self.root / "signed.json").write_bytes(grant)
+
+    def queue(self, host="matrix"):
+        _, key = self.create_policy()
+        self.publish(key, "v1", 1, runtime="None", host="matrix", activation="NextLaunch")
+        self.manager("next-install")
+        self.publish(key, "v2", 2, runtime="None", host=host, activation="NextLaunch")
+        self.manager("next-queue" if host == "matrix" else "next-mismatch")
+
+    def test_delayed_upgrade_and_rollback_across_processes(self):
+        self.queue()
+        self.manager("next-back")
+        self.manager("next-original")
+        self.manager("next-original")
+
+    def test_delayed_bad_factory_preserves_previous(self):
+        self.queue()
+        self.manager("next-reject")
+        self.manager("next-original")
+
+    def test_delayed_corrupt_bytes_preserve_previous(self):
+        self.queue()
+        entry = json.loads((self.root / "release-selection.json").read_text())["queued"]
+        (self.root / entry["id"] / "table/x").write_bytes(b"xx")
+        self.manager("next-original")
+
+    def test_mismatched_host_never_queued(self):
+        self.queue("other")
+        self.manager("next-original")
 
     def manager(self, stage, expected=0):
         result = subprocess.run(["dotnet", self.exe, self.root, "manager-" + stage, "unused"], timeout=30)

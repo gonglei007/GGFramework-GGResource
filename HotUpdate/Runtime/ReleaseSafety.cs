@@ -356,7 +356,9 @@ namespace GGFramework.GGHotUpdate
                 if (!string.IsNullOrEmpty(grant.stable?.version))
                 {
                     grant.stable.Validate();
-                    if (grant.stable.version == grant.release.version || grant.revoked.Contains(grant.stable.version))
+                    if (grant.stable.runtime != grant.release.runtime || grant.stable.host != grant.release.host ||
+                        grant.stable.activation != grant.release.activation ||
+                        grant.stable.version == grant.release.version || grant.revoked.Contains(grant.stable.version))
                         throw new InvalidDataException("Invalid stable release");
                 }
                 else grant.stable = null;

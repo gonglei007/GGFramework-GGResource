@@ -13,6 +13,7 @@ namespace GGFramework.GGHotUpdate.Editor
     public sealed class ReleaseProfile
     {
         public int schema = 1;
+        public string runtime = "", host = "", activation = "";
         public string output = "Build/HotUpdate", version = "v1";
         public ReleaseGroupRule[] groups = { new ReleaseGroupRule() };
 
@@ -212,6 +213,15 @@ namespace GGFramework.GGHotUpdate.Editor
                 row.Removed = before.Keys.Except(after.Keys).ToArray();
                 previews.Add(row);
             }
+            RuntimeBinding.Validate(profile.runtime, profile.host, profile.activation);
+            var paths = previews.SelectMany(row => row.Files.Select(f => row.Name + "/" + f.path)).ToArray();
+            bool dll = paths.Any(p => p.StartsWith("code/", StringComparison.Ordinal) && p.EndsWith(".dll.bytes", StringComparison.Ordinal));
+            bool lua = paths.Any(p => p.EndsWith(".lua", StringComparison.OrdinalIgnoreCase));
+            if ((profile.runtime == "HybridCLR" && (!dll || lua)) ||
+                (profile.runtime == "ToLua" && (!lua || dll)) ||
+                (profile.runtime == "None" && (lua || paths.Any(p => p.EndsWith(".dll.bytes", StringComparison.OrdinalIgnoreCase) ||
+                    p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)))))
+                throw new InvalidDataException("Release files do not match the selected runtime");
             ValidateCompatibility(new ReleaseSet { version = version, groups = entries.ToArray() });
             var hashes = new HashSet<string>(previews.SelectMany(r => r.Previous).Select(f => f.hash));
             return new ReleasePreview { Groups = previews.ToArray(), RemovedGroups = old.Keys.Except(previews.Select(r => r.Name)).ToArray(),

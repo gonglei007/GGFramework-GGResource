@@ -24,6 +24,12 @@ namespace GGFramework.GGHotUpdate
     public sealed class HotUpdateManager<T> : IDisposable where T : class, IDisposable
     {
         private readonly ReleaseSetStore store;
+        private readonly RuntimeBinding binding;
+        public bool HasQueuedRelease => selection?.queued != null;
+        private bool Delayed => binding != null && binding.Mode != ActivationMode.Immediate;
+        private bool Compatible(ReleaseSet set) => binding == null
+            ? string.IsNullOrEmpty(set.runtime) && string.IsNullOrEmpty(set.host) && string.IsNullOrEmpty(set.activation)
+            : binding.Matches(set);
         private readonly Func<ReleaseView, CancellationToken, Task<T>> prepare;
         private readonly FileStream lease;
         private readonly ReleaseSafety safety;
@@ -93,7 +99,15 @@ namespace GGFramework.GGHotUpdate
         public HotUpdateManager(string root, string clientVersion, string[] groups,
             Func<ReleaseView, CancellationToken, Task<T>> prepare, Func<ReleaseInfo, bool> authorize,
             ReleaseProtection protection, Action<ReleaseEvent> observer = null)
+            : this(root, clientVersion, groups, prepare, authorize, protection, observer, null) { }
+
+        public HotUpdateManager(string root, string clientVersion, string[] groups,
+            Func<ReleaseView, CancellationToken, Task<T>> prepare, Func<ReleaseInfo, bool> authorize,
+            ReleaseProtection protection, Action<ReleaseEvent> observer, RuntimeBinding binding)
         {
+            if (binding != null && (binding.Runtime == "HybridCLR" || binding.Runtime == "ToLua") && protection == null)
+                throw new ArgumentException("Explicit code bindings require a signed release policy");
+            this.binding = binding;
             this.authorize = authorize;
             this.prepare = prepare ?? throw new ArgumentNullException(nameof(prepare));
             store = new ReleaseSetStore(root, clientVersion, groups);
@@ -153,7 +167,7 @@ namespace GGFramework.GGHotUpdate
             return new ReleaseSelection();
         }
 
-        private async Task<bool> RestoreCore(CancellationToken token)
+        private async Task<bool> RestoreCore(CancellationToken token, string onlineTarget = null)
         {
             token.ThrowIfCancellationRequested();
             safety?.EnsureDurable();
@@ -163,6 +177,29 @@ namespace GGFramework.GGHotUpdate
             try { await Task.Run(() => store.RecoverPending(selection, token), token); }
             catch (Exception error) when (ReleaseSetStore.IsRecoverable(error)) { LastCleanupError = error; }
             if (selection.active == null) return false;
+            if (selection.queued != null && commit != Commit.MemoryOnly && Delayed &&
+                selection.queuedBy != RuntimeBinding.Launch)
+            {
+                var queued = selection.queued;
+                try
+                {
+                    var next = await Task.Run(() => Verify(queued, token), token);
+                    if ((onlineTarget == null || onlineTarget == next.release.version) && Authorized(next.release))
+                    {
+                        await Activate(queued, selection.active, Commit.Required, token);
+                        return true;
+                    }
+                    Report("superseded", next.release.version);
+                    SaveQueue(null, token);
+                }
+                catch (InvalidDataException error)
+                {
+                    RecoveryError = error;
+                    SaveQueue(null, token);
+                    Report("candidate-rejected", null, error.Message);
+                    if (binding.RequiresRestart) throw new InvalidOperationException("Restart before restoring prior code", error);
+                }
+            }
             try
             {
                 await Activate(selection.active, selection.previous, commit, token);
@@ -172,6 +209,8 @@ namespace GGFramework.GGHotUpdate
             {
                 token.ThrowIfCancellationRequested();
                 RecoveryError = error;
+                if (binding?.RequiresRestart == true)
+                    throw new InvalidOperationException("Restart before restoring prior code", error);
                 RejectDamaged(selection.active, error);
                 if (selection.previous == null) return false;
                 // An IO failure or a policy refusal does not prove the content is damaged.
@@ -199,8 +238,57 @@ namespace GGFramework.GGHotUpdate
                 rejectedPointers.Add(pointer.id);
         }
 
-        private bool Authorized(ReleaseSet release) => release.groups.All(info =>
+        private bool Authorized(ReleaseSet release) => Compatible(release) && release.groups.All(info =>
             (authorize == null || authorize(info)) && (updatePolicy == null || updatePolicy(info)));
+
+        // A queued pointer shares the selector's atomic rename and mirror. Active
+        // and previous stay untouched, including when the write is interrupted.
+        private void SaveQueue(ReleasePointer next, CancellationToken token)
+        {
+            var value = new ReleaseSelection { active = selection.active, previous = selection.previous,
+                queued = next, queuedBy = next == null ? null : RuntimeBinding.Launch };
+            var temp = store.PrepareSelection(value);
+            try { token.ThrowIfCancellationRequested(); store.Select(temp); }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+            selection = value;
+            try { PersistenceError = store.Mirror(value); }
+            catch (Exception error) { PersistenceError = error; }
+        }
+
+        private async Task<UpdateStatus> Queue(ReleasePointer next, CancellationToken token)
+        {
+            if (IsMemoryOnly || Active == null || safety != null && !safety.Healthy(Active.Files.Version))
+                throw new InvalidOperationException("Confirm a durable baseline before staging another version");
+            var data = await Task.Run(() => Verify(next, token), token);
+            if (!Authorized(data.release)) throw new InvalidDataException("Unexpected runtime or authorization");
+            binding.Preflight(new ReleaseView(store.PathFor(next), data.release));
+            SaveQueue(next, token);
+            Report("queued", data.release.version, binding.Mode.ToString());
+            return binding.Mode == ActivationMode.NextLaunch ? UpdateStatus.NextLaunch : UpdateStatus.RestartRequired;
+        }
+
+        public async Task<UpdateStatus> QueueRollbackAsync(CancellationToken token = default)
+        {
+            Enter();
+            try
+            {
+                safety?.EnsureDurable();
+                if (!Delayed || safety?.NeedsOnline == true || selection?.previous == null)
+                    return UpdateStatus.Declined;
+                return await Queue(selection.previous, token);
+            }
+            finally { busy = false; }
+        }
+
+        public void CancelQueuedRelease()
+        {
+            Enter();
+            try
+            {
+                if (HasQueuedRelease && !IsMemoryOnly) SaveQueue(null, CancellationToken.None);
+            }
+            finally { busy = false; }
+        }
 
         public async Task<bool> RollbackAsync(CancellationToken token = default)
         {
@@ -210,6 +298,7 @@ namespace GGFramework.GGHotUpdate
                 token.ThrowIfCancellationRequested();
                 safety?.EnsureDurable();
                 if (safety?.NeedsOnline == true) return false;
+                if (Delayed) throw new InvalidOperationException("Use QueueRollbackAsync and restart");
                 if (Active == null) selection = ReadSelection(out _);
                 if (selection.previous == null) return false;
                 await Activate(selection.previous, selection.active, Commit.Required, token);
@@ -269,7 +358,7 @@ namespace GGFramework.GGHotUpdate
                 }
                 finally
                 {
-                    if (selection.active != next && Directory.Exists(dir))
+                    if (selection.active != next && selection.queued != next && Directory.Exists(dir))
                         try { await Task.Run(() => Directory.Delete(dir, true)); }
                         catch (Exception error) { LastCleanupError = error; }
                 }
@@ -338,7 +427,10 @@ namespace GGFramework.GGHotUpdate
                         Active = null;
                         Close(revoked.Runtime);
                     }
-                    await RestoreCore(token);
+                    await RestoreCore(token, eligible ? release.version : "");
+                    if (HasQueuedRelease && !IsMemoryOnly &&
+                        (!eligible || store.ReadCatalog(selection.queued).release.version != release.version))
+                        SaveQueue(null, token);
                     if (eligible && Active != null && safety.Suspend(Active.Files.Version))
                         standby = Active;
                     if (!eligible || (safety.Blocked(release.version) && stable != null && Active == null))
@@ -371,7 +463,7 @@ namespace GGFramework.GGHotUpdate
                 }
                 attempted = release.version;
                 Report("checked", release.version);
-                if (!store.Accepts(release)) return UpdateStatus.Incompatible;
+                if (!store.Accepts(release) || !Compatible(release)) return UpdateStatus.Incompatible;
                 if (!Authorized(release)) throw new InvalidDataException("Untrusted group");
 
                 var previous = Active == null ? await RetainedPointer(token) : selection.active;
@@ -406,6 +498,7 @@ namespace GGFramework.GGHotUpdate
                             }
                         }
                         if (safety != null) await Renew(local, json, token);
+                        if (HasQueuedRelease) SaveQueue(null, token);
                     Report("current", release.version);
                         return UpdateStatus.Current;
                     }
@@ -423,6 +516,7 @@ namespace GGFramework.GGHotUpdate
                     if (contents == null) return UpdateStatus.Declined;
                     if (safety == null) foreach (var item in contents) item.manifest = null;
                     await Task.Run(() => store.Save(next, new ReleaseCatalog { release = release, contents = contents, proof = safety == null ? null : json }), token);
+                    if (Delayed && Active != null) return await Queue(next, token);
                     o.Progress?.Invoke("activate", contents.Length, contents.Length);
                     await Activate(next, previous, Commit.Required, token);
                     Report("installed", release.version);
@@ -432,7 +526,7 @@ namespace GGFramework.GGHotUpdate
                 {
                     Emit(new ReleaseEvent("transfer", release.version, null, session.PayloadBytes,
                         session.Retries, session.ElapsedMilliseconds, session.MirrorSwitches));
-                    if (selection.active != next && Directory.Exists(dir))
+                    if (selection.active != next && selection.queued != next && Directory.Exists(dir))
                         try { await Task.Run(() => Directory.Delete(dir, true)); } catch (Exception error) { LastCleanupError = error; }
                     await session.Trim();
                     if (session.CleanupError != null) LastCleanupError = session.CleanupError;
@@ -523,6 +617,7 @@ namespace GGFramework.GGHotUpdate
             var catalog = await Task.Run(() => Verify(next, token), token);
             if (!Authorized(catalog.release)) throw new UnauthorizedAccessException("Untrusted saved group");
             var view = new ReleaseView(store.PathFor(next), catalog.release);
+            binding?.Preflight(view);
             var undo = safety?.Begin(view.Version);
             T runtime = null;
             try
@@ -530,7 +625,13 @@ namespace GGFramework.GGHotUpdate
                 runtime = await prepare(view, token) ?? throw new InvalidDataException("Missing release runtime");
                 if (ReferenceEquals(runtime, Active?.Runtime)) throw new InvalidOperationException("Expected an isolated runtime");
                 var candidate = new ActiveRelease<T>(view, runtime);
-                await CommitAsync(candidate, new ReleaseSelection { active = next, previous = previous }, commit, token);
+                var pointers = new ReleaseSelection { active = next, previous = previous };
+                if (next == selection.active && selection.queued != null)
+                {
+                    pointers.queued = selection.queued;
+                    pointers.queuedBy = selection.queuedBy;
+                }
+                await CommitAsync(candidate, pointers, commit, token);
             }
             catch (Exception error)
             {

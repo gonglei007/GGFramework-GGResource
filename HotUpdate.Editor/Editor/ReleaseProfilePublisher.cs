@@ -59,7 +59,7 @@ namespace GGFramework.GGHotUpdate.Editor
                     Directory.CreateDirectory(root);
                     MoveSnapshot(Path.Combine(stage, row.Name, row.To), Path.Combine(root, row.To));
                 }
-                return PublishSetLocked(output, profile.version, versions);
+                return PublishSetLocked(output, profile.version, versions, profile);
             }
             finally { Directory.Delete(stage, true); }
         }
