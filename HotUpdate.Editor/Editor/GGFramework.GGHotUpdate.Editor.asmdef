@@ -4,6 +4,8 @@
   "references": [
     "GGFramework.GGHotUpdate"
   ],
+  "overrideReferences": true,
+  "precompiledReferences": ["Mono.Cecil.dll", "Newtonsoft.Json.dll"],
   "includePlatforms": [
     "Editor"
   ]

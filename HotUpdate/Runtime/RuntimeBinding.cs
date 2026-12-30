@@ -35,6 +35,9 @@ namespace GGFramework.GGHotUpdate
                 throw new InvalidDataException("Unsupported activation policy");
         }
 
+        // Components cannot contain ':'. Keep the journal, selector and cached grants in one trust domain.
+        public string Scope => Runtime + ":" + Host + ":" + Mode;
+
         internal bool Matches(ReleaseSet set) => set.runtime == Runtime && set.host == Host &&
             set.activation == Mode.ToString();
 

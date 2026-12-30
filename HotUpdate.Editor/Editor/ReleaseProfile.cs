@@ -14,6 +14,7 @@ namespace GGFramework.GGHotUpdate.Editor
     {
         public int schema = 1;
         public string runtime = "", host = "", activation = "";
+        public HybridContract hybrid;
         public string output = "Build/HotUpdate", version = "v1";
         public ReleaseGroupRule[] groups = { new ReleaseGroupRule() };
 
@@ -222,6 +223,14 @@ namespace GGFramework.GGHotUpdate.Editor
                 (profile.runtime == "None" && (lua || paths.Any(p => p.EndsWith(".dll.bytes", StringComparison.OrdinalIgnoreCase) ||
                     p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)))))
                 throw new InvalidDataException("Release files do not match the selected runtime");
+            if (profile.runtime == "HybridCLR")
+            {
+                var code = previews.Single(g => g.Name == "code");
+                if (profile.hybrid == null || profile.host != profile.hybrid.Fingerprint())
+                    throw new InvalidDataException("Missing or mismatched HybridCLR Player contract");
+                profile.hybrid.Check(code.Reuse ? Path.Combine(output, "code", code.To) : code.Source,
+                    code.Files.Select(file => file.path).ToArray());
+            }
             ValidateCompatibility(new ReleaseSet { version = version, groups = entries.ToArray() });
             var hashes = new HashSet<string>(previews.SelectMany(r => r.Previous).Select(f => f.hash));
             return new ReleasePreview { Groups = previews.ToArray(), RemovedGroups = old.Keys.Except(previews.Select(r => r.Name)).ToArray(),

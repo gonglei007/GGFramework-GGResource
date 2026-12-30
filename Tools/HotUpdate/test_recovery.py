@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -70,7 +71,7 @@ class ProcessRecoveryTests(unittest.TestCase):
             result = subprocess.run(["dotnet", self.exe, self.root, "protected-" + phase, "unused"], timeout=20)
             self.assertEqual(result.returncode, expected)
 
-    def publish(self, key, version, sequence, key_id="demo", **contract):
+    def publish(self, key, version, sequence, key_id="demo", ttl=3600, revoked=None, **contract):
         body = version.encode()
         listing = f"x|{hashlib.sha256(body).hexdigest()}|{len(body)}\n".encode()
         (self.root / "x").write_bytes(body)
@@ -79,7 +80,7 @@ class ProcessRecoveryTests(unittest.TestCase):
                      enableClientVersions=["1.*.*"], manifestSha256=hashlib.sha256(listing).hexdigest())
         grant = sign_set(dict(version=version, groups=[group], **contract), key=key, key_id=key_id,
                          channel="qa", platform="test", sequence=sequence,
-                         expires=int(time.time()) + 3600, revoked=["old"], rollout=100, openssl=shutil.which("openssl"))
+                         expires=int(time.time()) + ttl, revoked=revoked or ["old"], rollout=100, openssl=shutil.which("openssl"))
         (self.root / "signed.json").write_bytes(grant)
 
     def queue(self, host="matrix"):
@@ -113,6 +114,74 @@ class ProcessRecoveryTests(unittest.TestCase):
     def manager(self, stage, expected=0):
         result = subprocess.run(["dotnet", self.exe, self.root, "manager-" + stage, "unused"], timeout=30)
         self.assertEqual(result.returncode, expected)
+
+    def test_misrouted_grant_cannot_mutate_or_activate(self):
+        self.queue()
+        state = [self.root / name for name in ("release-selection.json", "release-safety.json")]
+        before = [p.read_bytes() for p in state]
+        self.manager("next-wrong-root")
+        self.assertEqual([p.read_bytes() for p in state], before)
+        for runtime, host, mode in [("None", "other", "NextLaunch"), ("ToLua", "matrix", "NextLaunch"),
+                                    ("None", "matrix", "Immediate")]:
+            self.publish(self.root / "demo.pem", "v2", 90, runtime=runtime, host=host, activation=mode,
+                         revoked=["v1"])
+            self.manager("next-mismatch")
+            self.manager("next-bootstrap-mismatch")
+            self.assertEqual([p.read_bytes() for p in state], before)
+        self.publish(self.root / "demo.pem", "v2", 3, runtime="None", host="matrix", activation="NextLaunch")
+        self.manager("next-renew")
+
+    def test_delayed_entry_exception_recovers_and_counts(self):
+        self.queue()
+        self.manager("next-fault")
+        journal = json.loads((self.root / "release-safety.json").read_bytes())
+        self.assertIn({"version": "v2", "count": 1}, journal["failures"])
+        self.manager("next-original")
+
+    def test_delayed_storage_failure_keeps_candidate_and_baseline(self):
+        self.queue()
+        pending = json.loads((self.root / "release-selection.json").read_bytes())["queued"]
+        path = self.root / pending["id"] / ".grant"
+        path.mkdir()
+        self.manager("next-locked")
+        path.rmdir()
+        self.manager("next-back")
+
+    def test_online_rollback_override_reports_decision(self):
+        self.queue()
+        keys = self.root / "keys.json"
+        keys.write_text(json.dumps(dict(json.loads(keys.read_bytes()), requireOnline=True)))
+        self.manager("next-online-back")
+        self.manager("next-held-back")
+
+    def test_delayed_poll_and_cancel(self):
+        for mode, prefix in [("NextLaunch", ""), ("RestartRequired", "restart-")]:
+            self.root = self.build / uuid.uuid4().hex
+            self.root.mkdir()
+            _, key = self.create_policy()
+            for n in (1, 2):
+                self.publish(key, f"v{n}", n, runtime="None", host="matrix", activation=mode)
+                action = prefix + "install" if n == 1 else ("poll" if not prefix else "restart-queue")
+                self.manager("next-" + action)
+
+    def test_renew_expired_queue_without_another_restart(self):
+        _, key = self.create_policy()
+        fields = dict(runtime="None", host="matrix", activation="NextLaunch")
+        self.publish(key, "v1", 1, **fields)
+        self.manager("next-install")
+        self.publish(key, "v2", 2, **fields)
+        self.manager("next-queue")
+        path = self.root / "release-selection.json"
+        queued = json.loads(path.read_bytes())["queued"]
+        # Simulate an expired, previously renewed proof with a real signature. No race with wall time.
+        with patch("time.time", return_value=time.time() - 3600):
+            self.publish(key, "v2", 3, ttl=60, **fields)
+        sidecar = self.root / queued["id"] / ".grant"
+        sidecar.write_bytes((self.root / "signed.json").read_bytes())
+        self.publish(key, "v2", 4, **fields)
+        self.manager("next-renew")
+        self.assertEqual(queued, json.loads(path.read_bytes())["active"])
+        self.assertEqual(sidecar.read_bytes(), (self.root / "signed.json").read_bytes())
 
     def test_renewal_survives_rotation_and_refuses_damaged_sidecar(self):
         _, key = self.create_policy()

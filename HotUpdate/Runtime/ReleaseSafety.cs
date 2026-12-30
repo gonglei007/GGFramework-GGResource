@@ -69,6 +69,14 @@ namespace GGFramework.GGHotUpdate
     // the rollback pointers: restoring a stale selector must never undo a learned withdrawal.
     internal sealed class ReleaseSafety
     {
+        internal sealed class ScopeMismatch : Exception { }
+        private readonly RuntimeBinding binding;
+        private void CheckBinding(ReleaseSet set)
+        {
+            if (binding == null ? !string.IsNullOrEmpty(set.runtime) : !binding.Matches(set))
+                throw new ScopeMismatch();
+        }
+
         [Serializable]
         private class LegacyJournal
         {
@@ -107,8 +115,10 @@ namespace GGFramework.GGHotUpdate
 
         internal static string PathFor(string root) => Path.Combine(root, "release-safety.json");
 
-        internal ReleaseSafety(string root, ReleaseProtection settings, Action<string, string, string> report)
+        internal ReleaseSafety(string root, ReleaseProtection settings, Action<string, string, string> report,
+            RuntimeBinding binding = null)
         {
+            this.binding = binding;
             this.report = report;
             path = PathFor(root);
             policy = JsonUtility.FromJson<ReleaseProtection>(JsonUtility.ToJson(settings));
@@ -379,6 +389,9 @@ namespace GGFramework.GGHotUpdate
             stable = null;
             EnsureDurable();
             var grant = Verify(proof, out var fingerprint);
+            // Even a valid signature from a sibling host must not advance this installation's floor,
+            // apply withdrawals, satisfy requireOnline or trigger restoration.
+            CheckBinding(grant.release);
             if (distinguishStale && grant.sequence < state.sequence)
             {
                 eligible = false;
@@ -414,6 +427,7 @@ namespace GGFramework.GGHotUpdate
             EnsureDurable();
             if (NeedsOnline) throw new UnauthorizedAccessException("Online authorization required");
             var grant = Verify(proof, out var fingerprint);
+            CheckBinding(grant.release);
             if (grant.rollout != 100 || grant.sequence == state.sequence && state.fingerprint != fingerprint)
                 throw new InvalidDataException("Expected a trusted full bootstrap grant");
             if (grant.sequence > state.sequence)

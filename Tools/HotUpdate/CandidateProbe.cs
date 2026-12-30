@@ -56,25 +56,80 @@ internal sealed class CandidateProbe : IDisposable
         {
             var settings = JsonUtility.FromJson<ReleaseProtection>(File.ReadAllText(Path.Combine(root, "keys.json")));
             string action = phase.Substring("manager-next-".Length);
-            var binding = new ResourcesOnly("matrix", ActivationMode.NextLaunch);
+            var binding = new ResourcesOnly("matrix", action.StartsWith("restart") ?
+                ActivationMode.RestartRequired : ActivationMode.NextLaunch);
+            if (action == "wrong-root")
+            {
+                try
+                {
+                    using var wrong = new HotUpdateManager<CandidateProbe>(root, "1.2.3", new[] { "table" },
+                        (files, _) => throw new Exception("Unexpected startup"), null, settings, null,
+                        new ResourcesOnly("other", ActivationMode.NextLaunch));
+                }
+                catch (InvalidDataException) { return; }
+                throw new Exception("Opened another host's protected root");
+            }
+            var events = new List<string>();
             int calls = 0;
             using var delayed = new HotUpdateManager<CandidateProbe>(root, "1.2.3", new[] { "table" },
                 (files, _) =>
                 {
                     calls++;
+                    if (action == "fault" && files.Version == "v2")
+                        throw new System.Reflection.TargetInvocationException(new Exception("invalid entry"));
                     if (action == "reject" && files.Version == "v2") throw new InvalidDataException("bad table");
                     return Task.FromResult(new CandidateProbe());
-                }, null, settings, null, binding);
+                }, null, settings, e => events.Add(e.Stage), binding);
             var url = new Uri("https://fixture.invalid/signed.json");
-            if (action == "install" || action == "queue" || action == "mismatch")
+            if (action == "mismatch")
+            {
+                if (await delayed.UpdateAsync(url) != UpdateStatus.Incompatible || calls != 0 || delayed.Active != null)
+                    throw new Exception("Wrong host touched a runtime");
+                return;
+            }
+            if (action == "bootstrap-mismatch")
+            {
+                if (await delayed.InstallBootstrapAsync(root, File.ReadAllText(Path.Combine(root, "signed.json"))))
+                    throw new Exception("Accepted incompatible bootstrap");
+                return;
+            }
+            if (action == "renew" || action == "online-back" || action == "held-back")
+            {
+                if (await delayed.UpdateAsync(url) != UpdateStatus.Current || delayed.Active.Files.Version != "v2" ||
+                    delayed.HasQueuedRelease || calls != 1) throw new Exception("Unexpected online activation");
+                delayed.ConfirmHealthy();
+                if (action == "online-back" && await delayed.QueueRollbackAsync() != UpdateStatus.NextLaunch)
+                    throw new Exception("Rollback not queued");
+                if (action == "held-back" && (!delayed.RollbackSuperseded || !events.Contains("rollback-superseded")))
+                    throw new Exception("Rollback not explicitly superseded");
+                return;
+            }
+            if (action == "poll" || action == "restart-queue")
+            {
+                var status = action == "poll" ? UpdateStatus.NextLaunch : UpdateStatus.RestartRequired;
+                if (await delayed.UpdateAsync(url) != status) throw new Exception("Queue failed");
+                delayed.ConfirmHealthy();
+                string file = Path.Combine(root,"release-selection.json");
+                string original = File.ReadAllText(file);
+                for (int i = 0; i < (action == "poll" ? 100 : 1); ++i)
+                    if (await delayed.UpdateAsync(url) != status || File.ReadAllText(file) != original || calls != 1)
+                        throw new Exception("Duplicate queue replaced or activated the candidate");
+                if (events.Count(e => e == "transfer") != 1) throw new Exception("Repeated payload preparation");
+                delayed.CancelQueuedRelease();
+                if (delayed.HasQueuedRelease || Directory.GetDirectories(root).Count(dir =>
+                    File.Exists(Path.Combine(dir, ".gg-owned"))) != 1) throw new Exception("Leaked queue");
+                return;
+            }
+            if (action == "install" || action == "queue" || action == "restart-install")
             {
                 var status = await delayed.UpdateAsync(url);
-                var expected = action == "install" ? UpdateStatus.Installed :
-                    action == "queue" ? UpdateStatus.NextLaunch : UpdateStatus.Incompatible;
+                var expected = action == "queue" ? UpdateStatus.NextLaunch : UpdateStatus.Installed;
                 if (status != expected || calls != 1 || delayed.HasQueuedRelease != (action == "queue"))
                     throw new Exception($"Unexpected {status} / {calls}");
             }
             else if (!await delayed.RestoreAsync()) throw new Exception("Not restored: " + delayed.RecoveryError);
+            if (action == "locked" && (!delayed.HasQueuedRelease || delayed.RecoveryError == null))
+                throw new Exception("Storage fault destroyed pending release");
             var version = action == "back" ? "v2" : "v1";
             if (delayed.Active.Files.Version != version ||
                 File.ReadAllText(Path.Combine(delayed.Active.Files.DirectoryFor("table"), "x")) != version)

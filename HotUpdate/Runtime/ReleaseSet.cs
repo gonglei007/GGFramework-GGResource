@@ -110,6 +110,44 @@ namespace GGFramework.GGHotUpdate
 
         internal string Root => root;
 
+        [Serializable]
+        private sealed class BindingRecord { public string scope; }
+
+        // Called under the writer lease, before opening (and possibly charging) a pending startup.
+        internal void RequireBinding(RuntimeBinding binding)
+        {
+            string file = Path.Combine(root, "release-binding.json");
+            BindingRecord existing;
+            try { existing = ReadJson<BindingRecord>(file); }
+            catch (FileNotFoundException) { existing = null; }
+            if (existing != null)
+            {
+                if (binding == null || existing.scope != binding.Scope)
+                    throw new InvalidDataException("Different host contract. Use a separate installation root.");
+                return;
+            }
+            if (binding == null) return;
+            // preview.11 has no binding marker. Adopt only an identifiable matching installation.
+            if (File.Exists(ReleaseSafety.PathFor(root)))
+            {
+                var old = Read(false) ?? Read(true);
+                if (old == null || !binding.Matches(ReadCatalog(old.active).release))
+                    throw new InvalidDataException("Cannot adopt a different or unknown installation root");
+            }
+            Replace(file, new BindingRecord { scope = binding.Scope }, default);
+        }
+
+        internal void RetireQueued(ReleasePointer old, ReleaseSelection keep)
+        {
+            if (old == null || old.id == keep.active.id || old.id == keep.previous?.id || old.id == keep.queued?.id)
+                return;
+            string dir = PathFor(old);
+            if (!Directory.Exists(dir) || (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return;
+            string pending = Path.Combine(dir, ".gg-pending");
+            if (File.Exists(pending) && File.ReadAllText(pending) == old.id &&
+                File.ReadAllText(Path.Combine(dir, ".gg-owned")) == old.id) Directory.Delete(dir, true);
+        }
+
         // The writer lease is held for the entire operation. Record ownership BEFORE
         // downloading or expanding the first object. A partial marker is never trusted.
         internal void Begin(ReleasePointer pointer)
