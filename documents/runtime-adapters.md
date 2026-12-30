@@ -1,4 +1,4 @@
-# GGHotUpdate preview.11 运行时接入
+# GGHotUpdate preview.12 运行时接入
 
 同一应用先在构建时选择运行时，启动时用代码创建对应适配器。客户端不根据网络返回的字符串反射创建类型。旧的无绑定版本集继续用原构造函数，已绑定的版本集必须显式配置匹配的宿主。跨模式迁移建议使用新安装根和独立渠道前缀，并保留旧主包的回退内容。
 
@@ -8,35 +8,47 @@
 | ToLua | HotUpdate.ToLua、GGLua 以及项目自己的 ToLua 原生库和桥 | table、bundle、asset | 独立 VM 试算后立即切换，亦可延迟 |
 | HybridCLR 社区版 | HotUpdate.HybridCLR、com.code-philosophy.hybridclr 10.0.0 | table、bundle、code | NextLaunch 或 RestartRequired |
 
-基础包为 HotUpdate 与 HotUpdate.Editor 0.1.0-preview.11，继续显式提供 Transport preview.6 和 Versioning preview.1。新包目录为仓库根目录下的 `HotUpdate.ToLua` 和 `HotUpdate.HybridCLR`。在 UPM 选择 Install package from git URL，按需安装。
+四个发行包同步为 0.1.0-preview.12，编辑器另依赖 Mono.Cecil 1.11.6。继续显式提供 Transport preview.6 和 Versioning preview.1。新包目录为仓库根目录下的 `HotUpdate.ToLua` 和 `HotUpdate.HybridCLR`。在 UPM 选择 Install package from git URL，按需安装。
 
 | 包 | Git URL |
 | --- | --- |
-| GGHotUpdate | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.11` |
-| GGHotUpdate.Editor | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.11` |
-| GGHotUpdate.ToLua | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.ToLua#hotupdate-tolua-v0.1.0-preview.11` |
-| GGHotUpdate.HybridCLR | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.HybridCLR#hotupdate-hybridclr-v0.1.0-preview.11` |
+| GGHotUpdate | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.12` |
+| GGHotUpdate.Editor | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.12` |
+| GGHotUpdate.ToLua | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.ToLua#hotupdate-tolua-v0.1.0-preview.12` |
+| GGHotUpdate.HybridCLR | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.HybridCLR#hotupdate-hybridclr-v0.1.0-preview.12` |
 
 ## 构建与发布
 
 1. 先确认目标平台。ToLua 需要本机可加载的绑定，Demo 还使用独立的 ggreward 预算插件。纯资源项目不安装任何代码适配包。HybridCLR 在项目中安装匹配的 IL2CPP 工具链，把业务规则放进独立 asmdef，加入 HybridCLR Settings 的热更新程序集清单，避免 AOT 主包直接引用该程序集。
 2. 选择 GGFramework → Hot Update → Release Manager。选择代码运行时、主包兼容 ID 和整套激活策略。HybridCLR 环境可用时，点击生成桥接与 AOT 文件。按目标平台编译业务 DLL，按依赖顺序准备。将 DLL 作为 `code/<程序集名>.dll.bytes` 发布。把该主包实际裁剪出的补充元数据随主包交付，勿从其他平台、Unity 版本或其他构建复制。
-3. 预览差异，确认版本集中的字段与客户端一致。下例为 schema 1 配置中的新增字段，保留原有 output、version、groups。
+3. 预览差异，确认版本集中的字段与客户端一致。由主包流水线生成 schema 1 配置并通过窗口载入。保留原有 output、version、groups，以下路径为示例。
 
 ```json
 {
   "runtime": "HybridCLR",
-  "host": "android-arm64-prod-build42",
-  "activation": "NextLaunch"
+  "host": "由下方 Fingerprint() 生成",
+  "activation": "NextLaunch",
+  "hybrid": {
+    "target": "Android", "hybridVersion": "10.0.0",
+    "strippedDirectory": "Build/Player/Android/AOT",
+    "bridgeFile": "Build/Player/Android/MethodBridge.inc",
+    "genericFile": "Assets/HybridCLR/Generate/AOTGenericReferences.cs",
+    "assemblies": ["Rules.Base", "Game.Hotfix"],
+    "metadata": ["mscorlib"],
+    "entryType": "Game.Hotfix.Entry", "entryMethod": "Grant",
+    "parameters": ["System.Int32"], "returnType": "System.Int32"
+  }
 }
 ```
 
-4. host 应随主包 ABI、裁剪、AOT 泛型、桥接代码或业务接口的不兼容变动而升级。客户端必须内置同一个值。示例工程用平台名演示，生产项目应绑定实际主包构建标识。平台与渠道还要由授权校验。签名覆盖完整版本集。候选与稳定版的三个字段必须一致。普通窗口上传不能替代[受保护发布](protected-release.md)。发布脚本中的 --require-group 参数逐个列出真实组名。
+4. host 应随主包 ABI、裁剪、AOT 泛型、桥接代码或业务接口的不兼容变动而升级。客户端必须内置同一个值。构建主包时，生成桥和裁剪文件后执行 `profile.host = profile.hybrid.Fingerprint()`，将结果写入主包的 PlayerHost 文本资源。归档 profile 和对应输入文件。后续热更使用归档值，禁止为通过校验临时重算或覆盖 host。指纹包含 Unity、目标、架构、裁剪级别、HybridCLR 版本、裁剪程序集内容、桥、泛型文件、白名单和调用约定。热更 DLL 字节由签名清单校验，不参与主包指纹。
+
+5. 预览和发布均用 Cecil 读取托管元数据。code 组只放白名单中同名的可移植 IL 文件。按依赖在前、入口在后排列，引用须存在于前置 DLL 或对应的裁剪程序集，版本一致。最后一个 DLL 必须包含唯一的约定 public static 入口。Unity 裁剪掉 netstandard 2.1 标准外观程序集时，发布工具逐项核对其类型引用在裁剪后的基础类库中是否存在。此规则不放宽业务程序集依赖检查。指纹能发现构建输入变化，不能证明裁剪后每个成员、泛型实例和原生桥均可调用，发布前仍须执行目标 Player。平台与渠道还要由授权校验。签名覆盖完整版本集。候选与稳定版的三个字段必须一致。普通窗口上传不能替代[受保护发布](protected-release.md)。发布脚本中的 --require-group 参数逐个列出真实组名。
 
 ## 宿主接入
 
 ```csharp
-var adapter = new HybridCode("android-arm64-prod-build42",
+var adapter = new HybridCode(Resources.Load<TextAsset>("PlayerHost").text,
     new[] { "Rules.Base", "Game.Hotfix" }, "Game.Hotfix.Entry",
     () => new[] { Resources.Load<TextAsset>("PlayerMetadata").bytes });
 var manager = new HotUpdateManager<GameContent>(

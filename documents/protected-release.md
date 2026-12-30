@@ -1,5 +1,14 @@
 # 受保护热更新接入与值班手册
 
+## preview.12 受保护主包迁移
+
+- 签发前核对候选和 stable 的 runtime、host、activation。三项必须同时匹配客户端。误投返回 Incompatible，不能提高序号、撤回本机版本、满足强制在线条件或触发旧队列。内置授权同样检查。首次打开受保护根时记录 release-binding.json。已有 preview.11 根必须能识别匹配的 active。新主包、不同契约或从无绑定模式迁移时，使用独立根并提供有效首装授权，保留旧根供旧主包回退。不要手删安全日志降低序号。
+- 同版本同内容复用排队结果。续签必须覆盖相同的完整描述符。先用新授权核对清单和本地内容，再更新授权并尝试本次启动激活。取消只回收选择记录不再引用且带所有权标识的待选目录。镜像落盘失败时优先保留文件。
+- 记录 queue-deferred、candidate-rejected、rollback-superseded、factory-failed。临时读故障且尚未装载 DLL 时保留候选并复核基线。延迟工厂未分类异常按运行时初始化失败计数，已装载 DLL 后必须退出进程。业务应显式分类临时外部依赖。不要在同进程降级 DLL。
+- requireOnline 项目要先让服务端授权回退目标，再安排 QueueRollbackAsync。若服务端目标覆盖本地回退，检查 RollbackSuperseded 和事件，并向用户显示实际运行版本。确认健康后再结束发布观察。
+
+详见[主包指纹与运行时接入](runtime-adapters.md)。
+
 GGHotUpdate 和 GGHotUpdate.Editor 的[预发布版本](hot-update.md#upm-安装与版本兼容)均为 0.1.0-preview.10。传输层仍是 Transport 0.1.0-preview.6。示例面向配置表、AssetBundle 和 Lua 组成的完整版本集。
 
 ## preview.10 故障处置
