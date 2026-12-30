@@ -17,6 +17,8 @@
 | GGHotUpdate.ToLua | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.ToLua#hotupdate-tolua-v0.1.0-preview.12` |
 | GGHotUpdate.HybridCLR | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.HybridCLR#hotupdate-hybridclr-v0.1.0-preview.12` |
 
+[包级回归记录](hot-update.md#preview12-远端验收)列出了两次 Unity Regression 的结果。[Demo 运行时矩阵](https://github.com/gonglei007/GGFramework-Demo/actions/runs/52763531967)分别检查主工程 ToLua、纯资源和 HybridCLR。Windows 验证实际运行，Android 验证 APK 内容和签名。
+
 ## 构建与发布
 
 1. 先确认目标平台。ToLua 需要本机可加载的绑定，Demo 还使用独立的 ggreward 预算插件。纯资源项目不安装任何代码适配包。HybridCLR 在项目中安装匹配的 IL2CPP 工具链，把业务规则放进独立 asmdef，加入 HybridCLR Settings 的热更新程序集清单，避免 AOT 主包直接引用该程序集。

@@ -4,6 +4,19 @@
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 
+## preview.12 远端验收
+
+2026-12-30，Windows / Unity 6000.7.0f1。`main` 上两次 Unity Regression 均通过，`results.json` 中的两个阶段均无跳过项。发布工具和共享 CI 的测试在 Unity 之外运行。
+
+| GitHub Actions | Edit Mode | Play Mode | 发布工具 | 共享 CI |
+| --- | ---: | ---: | ---: | ---: |
+| [9af2ff8 · 运行时与测试](https://github.com/gonglei007/GGFramework-GGResource/actions/runs/52761985709) | 56/56 | 3/3 | 44/44 | 7/7 |
+| [26d6029 · 四个包的标签提交](https://github.com/gonglei007/GGFramework-GGResource/actions/runs/52762169901) | 56/56 | 3/3 | 44/44 | 7/7 |
+
+[四个安装标签](runtime-adapters.md)均指向 [26d6029](https://github.com/gonglei007/GGFramework-GGResource/commit/26d6029806ea2dcaa7d2e594a51c9f4e64e882c0)。发布工具覆盖授权与目标不匹配、重复轮询 100 次不重复入队、授权过期后续签等边界。
+
+[Demo f6bb8c9 的集成回归](https://github.com/gonglei007/GGFramework-Demo/actions/runs/52763531967)单独验证了运行时组合。Windows 下 ToLua 脚本奖励为 7 → 14 → 7，纯资源工程的金币为 10 → 20 → 10，HybridCLR 在重启后切换或回滚，入口异常后能离线恢复已确认的 v1。三种 Android ARM64 APK 均通过构建和静态检查，设备安装、冷启动、断网与强杀恢复待验。
+
 ## preview.10 预发布版
 
 运行时与 Editor 同步为 `0.1.0-preview.10`。用相邻 Demo 的 `python tools/pack-hot-update.py --use-local-hot-update` 打包验证。两个包需同时升级，授权格式、安全日志版本、旧安装目录和 Transport 依赖均保持不变。请按[安装示例](#upm-安装与版本兼容)引用两个 preview.10 Git 标签。
