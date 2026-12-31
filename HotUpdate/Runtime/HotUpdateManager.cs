@@ -177,6 +177,7 @@ namespace GGFramework.GGHotUpdate
         }
 
         private bool queuedReadDeferred;
+        private ReleaseSetStore.PollCache pollCache;
         public bool RollbackSuperseded { get; private set; }
         private void SupersedeQueue(CancellationToken token)
         {
@@ -188,12 +189,22 @@ namespace GGFramework.GGHotUpdate
 
         // A valid current decision is allowed to renew the exact saved catalog. VerifySaved
         // compares the complete descriptor and all manifest digests, never just version strings.
-        private async Task<ReleaseCatalog> VerifyQueue(string proof, CancellationToken token)
+        private async Task<ReleaseCatalog> VerifyQueue(string proof, CancellationToken token, ReleaseCatalog poll = null)
         {
             var queued = selection.queued;
-            var data = await Task.Run(() => Verify(queued, token, proof), token);
-            if (proof != null)
+            bool renew = proof != null && await Task.Run(() =>
+                SavedProof(queued, poll ?? store.ReadCatalog(queued)) != proof, token);
+            // A changed sidecar or a new queue always starts with a full verification.
+            var cache = poll == null ? null : !renew && pollCache?.Fresh == true
+                ? pollCache : new ReleaseSetStore.PollCache();
+            pollCache = null;
+            var data = await Task.Run(() => Verify(queued, token, proof, cache), token);
+            if (renew)
+            {
                 await SaveProof(queued, proof, token);
+                Report("renewed", data.release.version);
+            }
+            pollCache = cache;
             return data;
         }
 
@@ -210,36 +221,84 @@ namespace GGFramework.GGHotUpdate
         // Do not require a still-valid OLD proof to rotate a key or renew a stable
         // lane. Verify the signed descriptor and every installed byte against the
         // accepted grant, then persist it before any promotion can retire the VM.
-        private async Task RefreshInstalled(ReleasePointer pointer, ReleaseSet target, ReleaseSet stable,
-            string proof, CancellationToken token)
+        // Read and compare every known identity before changing sidecars or the queue.
+        private async Task<ReleaseCatalog> InspectInstalled(ReleasePointer pointer, ReleaseSet target,
+            ReleaseSet stable, CancellationToken token)
         {
-            if (pointer == null) return;
+            if (pointer == null) return null;
             ReleaseCatalog local;
             try { local = await Task.Run(() => store.ReadCatalog(pointer), token); }
             catch (Exception error) when (ReleaseSetStore.IsRecoverable(error))
             {
-                // Normal startup handles damaged copies and temporary read errors.
-                return;
+                bool missing = error is FileNotFoundException || error is DirectoryNotFoundException;
+                if (!missing && ReleaseSetStore.IsStorageError(error) &&
+                    (stable != null || HasQueuedRelease || safety.RequireRollback))
+                {
+                    Report("rollback-unavailable", stable?.version, "catalog-busy");
+                    throw;
+                }
+                // Known missing/corrupt copies go through normal startup recovery.
+                return null;
             }
             CheckIdentity(local.release, target);
             CheckIdentity(local.release, stable);
+            return local;
+        }
+
+        private async Task RefreshInstalled(ReleasePointer pointer, ReleaseCatalog local,
+            ReleaseSet target, ReleaseSet stable, string proof, CancellationToken token)
+        {
+            if (local == null) return;
             var id = local.release.version;
             if ((target?.version != id && stable?.version != id) || safety.Blocked(id) ||
                 !Authorized(local.release)) return;
-            bool changed;
             try
             {
-                changed = await Task.Run(() =>
+                bool changed = await Task.Run(() =>
                 {
                     if (SavedProof(pointer, local) == proof) return false;
                     Verify(pointer, token, proof);
                     return true;
                 }, token);
+                if (!changed) return;
+                await SaveProof(pointer, proof, token);
+                Report("renewed", id);
             }
             catch (InvalidDataException) { return; } // Never renew damaged content.
-            if (!changed) return;
-            await SaveProof(pointer, proof, token);
-            Report("renewed", id);
+            catch (Exception error) when (ReleaseSetStore.IsStorageError(error))
+            {
+                Report("rollback-unavailable", id, "renewal-storage");
+                throw;
+            }
+        }
+
+        // Fail outside the candidate-rejection path. A blocked rollback must not evict a valid queue.
+        private async Task EnsureRollback(ReleasePointer previous, string candidate, CancellationToken token)
+        {
+            if (safety == null || selection.active == null) return; // first installation
+            string version = null;
+            try
+            {
+                if (previous == null) throw new InvalidDataException("Missing rollback pointer");
+                var local = await Task.Run(() => store.ReadCatalog(previous), token);
+                version = local.release.version;
+                // A known withdrawal takes precedence over a best-effort fallback.
+                if (!safety.RequireRollback && safety.Blocked(version))
+                {
+                    Report("rollback-unavailable", version, "blocked");
+                    return;
+                }
+                var data = await Task.Run(() => Verify(previous, token), token);
+                if (version == candidate || !safety.Healthy(version) || !Authorized(data.release))
+                    throw new InvalidDataException("Unconfirmed or ineligible rollback version");
+                binding?.Preflight(new ReleaseView(store.PathFor(previous), data.release));
+                Report("rollback-ready", version);
+            }
+            catch (Exception error) when (ReleaseSetStore.IsRecoverable(error))
+            {
+                Report("rollback-unavailable", version, ReleaseSetStore.IsStorageError(error) ? "storage" : "invalid");
+                throw new IOException("Cannot verify rollback baseline before promotion", error);
+            }
         }
 
         private async Task<ReleaseCatalog> ReadQueue(CancellationToken token)
@@ -262,7 +321,7 @@ namespace GGFramework.GGHotUpdate
         }
 
         private async Task<bool> RestoreCore(CancellationToken token, ReleaseSet onlineTarget = null,
-            string proof = null, ReleaseSet stable = null)
+            string proof = null, ReleaseSet stable = null, ReleaseSet offered = null)
         {
             token.ThrowIfCancellationRequested();
             safety?.EnsureDurable();
@@ -277,24 +336,27 @@ namespace GGFramework.GGHotUpdate
             }
             if (proof != null && commit != Commit.MemoryOnly && !IsMemoryOnly)
             {
-                if (HasQueuedRelease && Delayed)
+                var target = offered ?? onlineTarget;
+                var current = await InspectInstalled(selection.active, target, stable, token);
+                var prior = await InspectInstalled(selection.previous, target, stable, token);
+                var queued = HasQueuedRelease && Delayed ? await ReadQueue(token) : null;
+                if (queued != null)
                 {
-                    var queued = await ReadQueue(token);
-                    if (queued != null)
-                    {
-                        CheckIdentity(queued.release, onlineTarget);
-                        CheckIdentity(queued.release, stable);
-                        if (queued.release.version != onlineTarget?.version) SupersedeQueue(token);
-                    }
+                    CheckIdentity(queued.release, target);
+                    CheckIdentity(queued.release, stable);
                 }
-                await RefreshInstalled(selection.active, onlineTarget, stable, proof, token);
-                await RefreshInstalled(selection.previous, onlineTarget, stable, proof, token);
+                await RefreshInstalled(selection.active, current, onlineTarget, stable, proof, token);
+                await RefreshInstalled(selection.previous, prior, onlineTarget, stable, proof, token);
+                if (queued != null && queued.release.version != onlineTarget?.version) SupersedeQueue(token);
             }
             if (Active != null) return true;
             if (selection.queued != null && commit != Commit.MemoryOnly && Delayed &&
                 !queuedReadDeferred && selection.queuedBy != RuntimeBinding.Launch)
             {
                 var queued = selection.queued;
+                bool returning = queued.id == selection.previous?.id;
+                if (!returning && safety != null)
+                    await EnsureRollback(selection.active, onlineTarget?.version, token);
                 try
                 {
                     var next = await VerifyQueue(proof, token);
@@ -371,6 +433,7 @@ namespace GGFramework.GGHotUpdate
             var temp = store.PrepareSelection(value);
             try { token.ThrowIfCancellationRequested(); store.Select(temp); }
             finally { if (File.Exists(temp)) File.Delete(temp); }
+            pollCache = null;
             var retired = selection.queued;
             selection = value;
             try { PersistenceError = store.Mirror(value); }
@@ -523,6 +586,7 @@ namespace GGFramework.GGHotUpdate
                 string json;
                 ReleaseSet release;
                 bool eligible = true;
+                ReleaseSet stable = null;
                 try
                 {
                     json = await session.Descriptor();
@@ -536,7 +600,6 @@ namespace GGFramework.GGHotUpdate
                     release = JsonUtility.FromJson<ReleaseSet>(json) ?? throw new InvalidDataException("Missing release");
                 else
                 {
-                    ReleaseSet stable;
                     try { release = safety.Accept(json, out eligible, out stable, o.RestoreOnStaleGrant); }
                     catch (ReleaseSafety.ScopeMismatch)
                     {
@@ -568,7 +631,7 @@ namespace GGFramework.GGHotUpdate
                         Active = null;
                         Close(revoked.Runtime);
                     }
-                    await RestoreCore(token, eligible ? release : null, json, stable);
+                    await RestoreCore(token, eligible ? release : null, json, stable, release);
                     if (queuedReadDeferred && Active != null) return UpdateStatus.Declined;
                     if (HasQueuedRelease && !IsMemoryOnly && !eligible) SupersedeQueue(token);
                     if (eligible && Active != null && safety.Suspend(Active.Files.Version))
@@ -613,10 +676,27 @@ namespace GGFramework.GGHotUpdate
                     if (saved?.release.version == release.version)
                     {
                         CheckIdentity(saved.release, release);
-                        if (safety != null && saved.proof != json)
-                            await VerifyQueue(json, token);
-                        Report("queue-reused", release.version);
-                        return binding.Mode == ActivationMode.NextLaunch ? UpdateStatus.NextLaunch : UpdateStatus.RestartRequired;
+                        try
+                        {
+                            var ready = await VerifyQueue(safety == null ? null : json, token, saved);
+                            if (!Authorized(ready.release)) return UpdateStatus.Declined;
+                            Report("queue-reused", release.version);
+                            return binding.Mode == ActivationMode.NextLaunch ? UpdateStatus.NextLaunch : UpdateStatus.RestartRequired;
+                        }
+                        catch (InvalidDataException error)
+                        {
+                            RecoveryError = error;
+                            SaveQueue(null, token);
+                            Report("candidate-rejected", release.version, "invalid-queued-content");
+                            // Fall through to the normal preparation path, once.
+                        }
+                        catch (Exception error) when (ReleaseSetStore.IsStorageError(error))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            RecoveryError = error;
+                            Report("queue-deferred", release.version, "storage");
+                            return UpdateStatus.Declined;
+                        }
                     }
                     if (HasQueuedRelease) SupersedeQueue(token);
                 }
@@ -683,6 +763,10 @@ namespace GGFramework.GGHotUpdate
                     if (contents == null) return UpdateStatus.Declined;
                     if (safety == null) foreach (var item in contents) item.manifest = null;
                     await Task.Run(() => store.Save(next, new ReleaseCatalog { release = release, contents = contents, proof = safety == null ? null : json }), token);
+                    bool promised = stable != null && Active?.Files.Version == stable.version &&
+                        release.version != stable.version;
+                    if (safety?.RequireRollback == true || promised)
+                        await EnsureRollback(previous, release.version, token);
                     if (Delayed && Active != null) return await Queue(next, token);
                     o.Progress?.Invoke("activate", contents.Length, contents.Length);
                     await Activate(next, previous, Commit.Required, token);
@@ -774,9 +858,9 @@ namespace GGFramework.GGHotUpdate
             catch (FileNotFoundException) { return catalog.proof; }
         }
 
-        private ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token, string renewal = null)
+        private ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token, string renewal = null, ReleaseSetStore.PollCache poll = null)
         {
-            var catalog = store.Verify(pointer, token);
+            var catalog = store.Verify(pointer, token, poll);
             if (safety != null)
             {
                 catalog.proof = renewal ?? SavedProof(pointer, catalog);

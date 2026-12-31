@@ -230,7 +230,7 @@ def verified_prior(raw, options, previous_public_key):
 
 def publish_protected(root, version, origin, *, clients, groups, initialize=False,
                       recover_sha256=None, previous_public_key=None, stable_version=None,
-                      min_validity_seconds=300, edge_urls=(), require_range=False, **options):
+                      min_validity_seconds=300, edge_urls=(), require_range=False, deep_edge=False, **options):
     if not clients or not groups:
         raise ValueError("Protected publication requires target clients and exact groups")
     objects, selected = plan(root, "release-sets", version)
@@ -258,6 +258,8 @@ def publish_protected(root, version, origin, *, clients, groups, initialize=Fals
             objects[name] = item
     if min_validity_seconds < 1:
         raise ValueError("Expected a positive minimum validity")
+    if deep_edge and not edge_urls:
+        raise ValueError("--deep-edge requires --edge-url")
     if require_range and not edge_urls:
         raise ValueError("Specify --edge-url with --require-range")
 
@@ -292,7 +294,7 @@ def publish_protected(root, version, origin, *, clients, groups, initialize=Fals
         if edge_urls:
             from check_edge import verify
             for url in edge_urls:
-                verify(url, hashlib.sha256(signed).hexdigest(), require_range=require_range)
+                verify(url, hashlib.sha256(signed).hexdigest(), require_range=require_range, deep=deep_edge)
         check_time()
         return signed
 
@@ -419,6 +421,7 @@ if __name__ == "__main__":
     parser.add_argument("--min-validity-seconds", type=int)
     parser.add_argument("--edge-url", action="append", default=[])
     parser.add_argument("--require-range", action="store_true")
+    parser.add_argument("--deep-edge", action="store_true")
     parser.add_argument("--openssl", default="openssl")
     for field in ("key-id", "channel", "platform"):
         parser.add_argument("--" + field)
@@ -427,16 +430,16 @@ if __name__ == "__main__":
     for field in ("client", "require-group", "revoke"):
         parser.add_argument("--" + field, action="append", default=[])
     args = parser.parse_args()
-    if (args.edge_url or args.require_range) and not args.apply:
+    if (args.edge_url or args.deep_edge or args.require_range) and not args.apply:
         parser.error("Edge verification requires --apply")
     protected = [args.sign_key, args.key_id, args.channel, args.platform, args.sequence, args.expires, args.rollout]
-    if any(v is not None for v in protected + [args.stable_version, args.min_validity_seconds]) or args.edge_url or args.require_range or args.client or args.require_group or args.revoke or args.initialize or args.recover_sha256 or args.previous_public_key:
+    if any(v is not None for v in protected + [args.stable_version, args.min_validity_seconds]) or args.edge_url or args.deep_edge or args.require_range or args.client or args.require_group or args.revoke or args.initialize or args.recover_sha256 or args.previous_public_key:
         if args.group != "release-sets" or any(v is None for v in protected):
             parser.error("Specify all signing options for release-sets, including --rollout")
         signed = publish_protected(args.root, args.version,
             Origin(args.origin, os.getenv("GG_RELEASE_TOKEN")) if args.apply else None,
             clients=args.client, groups=args.require_group, initialize=args.initialize,
-            stable_version=args.stable_version, edge_urls=args.edge_url, require_range=args.require_range,
+            stable_version=args.stable_version, edge_urls=args.edge_url, require_range=args.require_range, deep_edge=args.deep_edge,
             min_validity_seconds=300 if args.min_validity_seconds is None else args.min_validity_seconds,
             recover_sha256=args.recover_sha256, previous_public_key=args.previous_public_key, key=args.sign_key, key_id=args.key_id,
             channel=args.channel, platform=args.platform, sequence=args.sequence, expires=args.expires,

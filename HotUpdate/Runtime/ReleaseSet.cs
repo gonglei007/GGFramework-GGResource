@@ -357,9 +357,18 @@ namespace GGFramework.GGHotUpdate
             pointer.digest = ContentFile.Digest(path);
         }
 
-        internal ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token)
+        // One manager's last hot poll only. Never supplied to activation, restore or rollback.
+        internal sealed class PollCache
         {
-            try { return VerifyFiles(pointer, token); }
+            private readonly System.Diagnostics.Stopwatch age = System.Diagnostics.Stopwatch.StartNew();
+            internal bool Fresh => age.ElapsedMilliseconds < 30000;
+            internal readonly Dictionary<string, (long modified, long created)> Stamps =
+                new Dictionary<string, (long, long)>();
+        }
+
+        internal ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token, PollCache poll = null)
+        {
+            try { return VerifyFiles(pointer, token, poll); }
             catch (Exception e) when (e is FileNotFoundException || e is DirectoryNotFoundException)
             {
                 throw new InvalidDataException("Missing release content", e);
@@ -379,7 +388,7 @@ namespace GGFramework.GGHotUpdate
             return data;
         }
 
-        private ReleaseCatalog VerifyFiles(ReleasePointer pointer, CancellationToken token)
+        private ReleaseCatalog VerifyFiles(ReleasePointer pointer, CancellationToken token, PollCache poll)
         {
             string dir = PathFor(pointer);
             var data = ReadCatalog(pointer);
@@ -394,9 +403,20 @@ namespace GGFramework.GGHotUpdate
                     token.ThrowIfCancellationRequested();
                     // File.Exists hides access errors. Let temporary IO failures reach the recovery path.
                     string path = Path.Combine(dir, info.group, ContentFile.SafePath(file?.path));
-                    if (file.hash?.Length != 64 || new FileInfo(path).Length != file.length ||
-                        !string.Equals(file.hash, ContentFile.Digest(path, false, token), StringComparison.OrdinalIgnoreCase))
+                    var entry = new FileInfo(path);
+                    if (file.hash?.Length != 64 || entry.Length != file.length)
                         throw new InvalidDataException("Damaged group " + info.group);
+                    var stamp = (entry.LastWriteTimeUtc.Ticks, entry.CreationTimeUtc.Ticks);
+                    if (poll != null && poll.Stamps.TryGetValue(path, out var prior) && prior.Equals(stamp))
+                    {
+                        // Metadata alone cannot tell whether another writer has locked the file.
+                        using var readable = File.OpenRead(path);
+                        if (readable.Length == file.length) continue;
+                        throw new InvalidDataException("Changed size in " + info.group);
+                    }
+                    if (!string.Equals(file.hash, ContentFile.Digest(path, false, token), StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Damaged group " + info.group);
+                    if (poll != null) poll.Stamps[path] = stamp;
                 }
             }
             return data;

@@ -180,6 +180,139 @@ class ProcessRecoveryTests(unittest.TestCase):
             new = json.loads((self.root / "release-selection.json").read_bytes())["queued"]
             self.assertEqual(json.loads((self.root / new["id"] / ".catalog").read_bytes())["release"]["version"], "v3")
 
+    def blocked_baseline(self, path):
+        self.queue()
+        selector = self.root / "release-selection.json"
+        before = selector.read_bytes()
+        base = self.root / json.loads(before)["active"]["id"]
+        baseline = json.loads((base / ".catalog").read_bytes())["release"]
+        current = self.payload()["release"]
+        with patch("time.time", return_value=time.time() - 7200):
+            (base / ".grant").write_bytes(self.issue(baseline, 1))
+        fresh = self.issue(current, 4, baseline)
+        self.manager("next-blocked-" + path)
+        self.assertEqual(before, selector.read_bytes())
+        self.manager("next-stable-back")
+        self.assertEqual((base / ".grant").read_bytes(), fresh)
+        self.manager("next-original")
+
+    def test_busy_rollback_catalog_blocks_promotion(self):
+        self.blocked_baseline(".catalog")
+
+    def test_busy_rollback_proof_blocks_promotion(self):
+        self.blocked_baseline(".grant")
+
+    def test_busy_rollback_payload_blocks_promotion(self):
+        self.blocked_baseline("table/x")
+
+    def test_active_identity_conflict_keeps_unrelated_queue(self):
+        self.queue()
+        selector = self.root / "release-selection.json"
+        before = selector.read_bytes()
+        saved = json.loads(before)
+        self.publish(self.root / "demo.pem", "v3", 3, runtime="None", host="matrix", activation="NextLaunch")
+        self.issue(dict(self.payload()["release"], version="v1"), 4)
+        self.manager("next-conflict")
+        self.assertEqual(before, selector.read_bytes())
+        self.assertTrue((self.root / saved["queued"]["id"] / "table/x").exists())
+
+    def test_unselected_offer_still_checks_queue_identity(self):
+        self.queue()
+        selector = self.root / "release-selection.json"
+        before = selector.read_bytes()
+        base = self.root / json.loads(before)["active"]["id"]
+        baseline = json.loads((base / ".catalog").read_bytes())["release"]
+        self.publish(self.root / "demo.pem", "v3", 3, runtime="None", host="matrix", activation="NextLaunch")
+        self.issue(dict(self.payload()["release"], version="v2"), 4, baseline, rollout=0)
+        self.manager("next-conflict")
+        self.assertEqual(before, selector.read_bytes())
+        self.assertFalse((base / ".grant").exists())
+
+    def test_strict_immediate_upgrade_checks_baseline_even_without_stable_lane(self):
+        _, key = self.create_policy()
+        config = self.root / "keys.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), requireRollback=True)))
+        self.publish(key, "v1", 1)
+        self.manager("initial")
+        selector = self.root / "release-selection.json"
+        before = selector.read_bytes()
+        self.publish(key, "v2", 2)
+        self.manager("strict")
+        self.assertEqual(before, selector.read_bytes())
+        self.manager("offline")
+
+    def poll_payload(self, action):
+        _, key = self.create_policy()
+        fields = dict(runtime="None", host="matrix", activation="NextLaunch")
+        self.publish(key, "v1", 1, **fields)
+        self.manager("next-install")
+        self.publish(key, "v2", 2, **fields)
+        grant = self.root / "signed.json"
+        old = grant.read_bytes()
+        (self.root / "new.json").write_bytes(self.issue(self.payload()["release"], 3))
+        grant.write_bytes(old)
+        self.manager("next-poll-" + action)
+        self.manager("next-back")
+
+    def test_expired_baseline_cannot_promote_offline_before_renewal(self):
+        self.queue()
+        selector = self.root / "release-selection.json"
+        before = selector.read_bytes()
+        base = self.root / json.loads(before)["active"]["id"]
+        baseline = json.loads((base / ".catalog").read_bytes())["release"]
+        current = self.payload()["release"]
+        with patch("time.time", return_value=time.time() - 7200):
+            (base / ".grant").write_bytes(self.issue(baseline, 1))
+        self.manager("next-offline-expired")
+        self.assertEqual(before, selector.read_bytes())
+        self.issue(current, 4, baseline)
+        self.manager("next-stable-back")
+        self.manager("next-original")
+
+    def test_queue_poll_cached_corrupt(self):
+        self.poll_payload("cached-corrupt")
+
+    def test_queue_poll_cached_missing(self):
+        self.poll_payload("cached-missing")
+
+    def test_queue_poll_missing(self):
+        self.poll_payload("missing")
+
+    def test_queue_poll_corrupt(self):
+        self.poll_payload("corrupt")
+
+    def test_queue_poll_missing_renew(self):
+        self.poll_payload("missing-renew")
+
+    def test_queue_poll_corrupt_renew(self):
+        self.poll_payload("corrupt-renew")
+
+    def test_queue_poll_locked(self):
+        self.poll_payload("locked")
+
+    def test_queue_poll_valid_renew(self):
+        self.poll_payload("valid-renew")
+
+    def test_queue_poll_valid(self):
+        self.poll_payload("valid")
+
+    def stalled_modal(self, action):
+        _, key = self.create_policy()
+        self.publish(key, "v1", 1, runtime="None", host="matrix", activation="NextLaunch")
+        self.manager("next-dialog-" + action)
+
+    def test_dialog_confirm_timeout(self):
+        self.stalled_modal("confirm-timeout")
+
+    def test_dialog_review_timeout(self):
+        self.stalled_modal("review-timeout")
+
+    def test_dialog_confirm_cancel(self):
+        self.stalled_modal("confirm-cancel")
+
+    def test_dialog_review_cancel(self):
+        self.stalled_modal("review-cancel")
+
     def test_missing_queue_during_poll(self):
         _, key = self.create_policy()
         fields = dict(runtime="None", host="matrix", activation="NextLaunch")
@@ -217,10 +350,10 @@ class ProcessRecoveryTests(unittest.TestCase):
     def payload(self):
         return json.loads(base64.b64decode(json.loads((self.root / "signed.json").read_bytes())["payload"]))
 
-    def issue(self, release, sequence, stable=None, key_id="demo", revoked=None):
+    def issue(self, release, sequence, stable=None, key_id="demo", revoked=None, rollout=100):
         raw = sign_set(release, key=self.root / (key_id + ".pem"), key_id=key_id, channel="qa",
                        platform="test", sequence=sequence, expires=int(time.time()) + 3600,
-                       revoked=revoked or ["old"], rollout=100, openssl=shutil.which("openssl"), stable=stable)
+                       revoked=revoked or ["old"], rollout=rollout, openssl=shutil.which("openssl"), stable=stable)
         (self.root / "signed.json").write_bytes(raw)
         return raw
 

@@ -5,12 +5,14 @@ import hashlib
 import http.client
 import json
 import time
+from contextlib import contextmanager
 from urllib.parse import quote, urljoin, urlsplit
 
 LIMIT = 8 * 1024 * 1024
 
 
-def read(url, limit, start=None):
+@contextmanager
+def response_for(url, limit, start=None):
     parts = urlsplit(url)
     local = parts.scheme == 'http' and parts.hostname in ('127.0.0.1', '::1', 'localhost')
     if not parts.hostname or parts.username or parts.fragment or (not local and parts.scheme != 'https'):
@@ -29,15 +31,56 @@ def read(url, limit, start=None):
                 raise ValueError('Invalid Content-Range')
         elif response.status != 200:
             raise ValueError(f'Unexpected status {response.status}')
-        data = response.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError('Response too large')
-        return response.status, data
+        yield response
     finally:
         client.close()
 
 
-def verify(url, expected, require_range=False):
+def read(url, limit, start=None):
+    with response_for(url, limit, start) as response:
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError('Response too large')
+        return response.status, data
+
+
+def stream_digest(response, length, tail_start=0):
+    """Constant-memory verification of the complete response and its Range suffix."""
+    full, suffix = hashlib.sha256(), hashlib.sha256()
+    count = 0
+    while True:
+        chunk = response.read(min(256 * 1024, length - count + 1))
+        if not chunk:
+            break
+        full.update(chunk)
+        suffix.update(chunk[max(0, tail_start - count):])
+        count += len(chunk)
+        if count > length:
+            raise ValueError('Payload too long')
+    if count != length:
+        raise ValueError('Truncated payload')
+    return full.hexdigest(), suffix.hexdigest()
+
+
+def check_payload(url, sha, length, require_range):
+    if type(length) is not int or length <= 0:
+        raise ValueError('Expected a declared positive payload length')
+    offset = length // 2
+    with response_for(url, length) as full:
+        digest, suffix = stream_digest(full, length, offset)
+        if digest != sha:
+            raise ValueError('Canary mismatch or damaged archive')
+    with response_for(url, length, offset) as partial:
+        if require_range and partial.status != 206:
+            raise ValueError('Range not supported')
+        size = length - offset if partial.status == 206 else length
+        actual, _ = stream_digest(partial, size)
+        if actual != (suffix if partial.status == 206 else digest):
+            raise ValueError('Range response differs from full canary')
+        return partial.status
+
+
+def verify(url, expected, require_range=False, deep=False):
     _, signed = read(url, LIMIT)
     if hashlib.sha256(signed).hexdigest() != expected.lower():
         raise ValueError('Stale or unexpected protected pointer')
@@ -57,21 +100,23 @@ def verify(url, expected, require_range=False):
                 if hashlib.sha256(manifest).hexdigest() != group['manifestSha256']:
                     raise ValueError('Manifest mismatch for ' + group['group'])
                 files = [line.split('|') for line in manifest.decode('utf-8').splitlines()]
-                name, sha, length = min(files, key=lambda row: int(row[2]))
-                length = int(length)
-                if not 0 < length <= LIMIT:
+                files = sorted(((name, sha, int(n)) for name, sha, n in files), key=lambda f: f[2])
+                if not files or files[0][2] <= 0 or (not deep and files[0][2] > LIMIT):
                     raise ValueError('Provide a small canary file in each group')
-                sample = urljoin(root, quote(name))
-                _, data = read(sample, length)
-                if len(data) != length or hashlib.sha256(data).hexdigest() != sha:
-                    raise ValueError('Canary mismatch for ' + group['group'])
-                offset = length // 2
-                status, tail = read(sample, length, offset)
-                if tail != (data[offset:] if status == 206 else data):
-                    raise ValueError('Range response differs from full canary')
-                if require_range and status != 206:
-                    raise ValueError('Range not supported')
-                results.append(dict(lane=lane, group=group['group'], mirror=index, status=status, bytes=length))
+                samples = [('canary', *files[0])]
+                if deep:
+                    if len(files) > 1:
+                        samples.append(('largest', *files[-1]))
+                    if group.get('archive'):
+                        samples.append(('full', group['archive'], group['archiveSha256'], group.get('archiveBytes')))
+                    if group.get('deltaBytes'):
+                        samples.append(('delta', 'delta.zip', group['deltaSha256'], group['deltaBytes']))
+                for kind, name, sha, length in samples:
+                    status = check_payload(urljoin(root, quote(name)), sha, length, require_range)
+                    results.append(dict(lane=lane, group=group['group'], mirror=index, kind=kind,
+                                        status=status, bytes=length))
+    if grant['expiresUtc'] <= time.time():
+        raise ValueError('Grant expired during edge verification')
     if not results:
         raise ValueError('No mirrors checked')
     return dict(version=grant['release']['version'], sequence=grant['sequence'], checks=results)
@@ -82,5 +127,6 @@ if __name__ == '__main__':
     parser.add_argument('url')
     parser.add_argument('sha256')
     parser.add_argument('--require-range', action='store_true')
+    parser.add_argument('--deep', action='store_true', help='Also verify largest files and declared full/delta archives')
     cli = parser.parse_args()
-    print(json.dumps(verify(cli.url, cli.sha256, cli.require_range), indent=2))
+    print(json.dumps(verify(cli.url, cli.sha256, cli.require_range, cli.deep), indent=2))

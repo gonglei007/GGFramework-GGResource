@@ -1,6 +1,8 @@
 # GGResource
 
-**preview.13 预发布版**　[故障恢复与升级要求](documents/protected-release.md#preview13-升级前检查)。四个包使用同一版本，按需安装适配器。
+**preview.14 预发布版**　[回退预检、候选修复、确认超时和 CDN 深度检查](documents/protected-release.md#preview14-投产检查)。核心、Editor 和所选适配器请统一使用 0.1.0-preview.14。
+
+**从 preview.13 升级**　[故障恢复与升级要求](documents/protected-release.md#preview13-升级前检查)。四个包使用同一版本，按需安装适配器。
 
 [选择纯资源、ToLua 或 HybridCLR](documents/runtime-adapters.md)。按主包选择适配器、签名契约和激活时机，跨重启恢复整套配置、资源和代码。
 
@@ -16,7 +18,7 @@
 
 **统一热更新**　[preview.5 迁移说明](documents/hot-update.md#preview5-可靠性与迁移)涵盖回滚持久化、异常退出清理、下载取消与混合发布。已发布版本见下方链接。
 
-[安装与发布指南](documents/hot-update.md) 介绍整套激活、离线回滚和启动恢复。GGHotUpdate [运行时](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.13) 和 [发布工具](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.13) 均为 `0.1.0-preview.13`，配套 [Transport preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)，支持跨组并发控制、断点续传和增量 ZIP。GGLua 沿用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1)。
+[安装与发布指南](documents/hot-update.md) 介绍整套激活、离线回滚和启动恢复。GGHotUpdate [运行时](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-v0.1.0-preview.14) 和 [发布工具](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/hotupdate-editor-v0.1.0-preview.14) 均为 `0.1.0-preview.14`，配套 [Transport preview.6](https://github.com/gonglei007/GGFramework-GGNetwork/releases/tag/transport-v0.1.0-preview.6)，支持跨组并发控制、断点续传和增量 ZIP。GGLua 沿用 [preview.1](https://github.com/gonglei007/GGFramework-GGResource/releases/tag/lua-v0.1.0-preview.1)。
 
 [统一热更新架构图](documents/hot-update.md#统一热更新架构图) · [热更新原理图](documents/hot-update.md#热更新原理图) · [在线交互体验](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html)
 

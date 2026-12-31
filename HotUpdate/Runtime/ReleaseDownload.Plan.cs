@@ -152,6 +152,28 @@ namespace GGFramework.GGHotUpdate
             return bytes >= 0 ? bytes : throw new IOException("Unknown disk capacity");
         }
 
+        // A destroyed view may never finish its Task. Do not retain the writer lease
+        // while waiting for a UI continuation after cancellation or the session deadline.
+        private async Task<TDecision> AwaitDecision<TDecision>(Task<TDecision> decision)
+        {
+            if (!decision.IsCompleted)
+            {
+                var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using (token.Register(() => cancelled.TrySetResult(true)))
+                {
+                    if (await Task.WhenAny(decision, cancelled.Task) != decision)
+                    {
+                        _ = decision.ContinueWith(fault => { _ = fault.Exception; }, CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                        token.ThrowIfCancellationRequested();
+                    }
+                }
+            }
+            token.ThrowIfCancellationRequested();
+            return await decision;
+        }
+
         private async Task<bool> Approve(Group[] groups, UpdateResult single, int missing, long installed, long staging)
         {
             long reserve = options.ReserveBytes;
@@ -166,7 +188,7 @@ namespace GGFramework.GGHotUpdate
                 var retired = Storage == null ? new List<RetiredInstallation>() :
                     await Task.Run(() => Storage.Retired(Selection, token), token);
                 plan = new ReleasePlan(files, retired, missing, download, installed, staging, reserve, Available());
-                decision = await review(plan, token);
+                decision = await AwaitDecision(review(plan, token));
                 token.ThrowIfCancellationRequested();
                 if (decision != PlanDecision.Proceed && decision != PlanDecision.CleanRetiredAndProceed)
                     return false;
@@ -176,7 +198,7 @@ namespace GGFramework.GGHotUpdate
             var confirm = missing == 0 ? null : options.Confirm;
             if (!clean && Available() < required) throw new IOException("Insufficient disk space for release");
             token.ThrowIfCancellationRequested();
-            if (confirm != null && !await confirm(missing, download, token))
+            if (confirm != null && !await AwaitDecision(confirm(missing, download, token)))
             {
                 token.ThrowIfCancellationRequested();
                 return false;

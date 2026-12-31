@@ -140,6 +140,91 @@ internal sealed class CandidateProbe : IDisposable
                 if (await delayed.QueueRollbackAsync() != UpdateStatus.NextLaunch) throw new Exception("No rollback");
                 return;
             }
+            if (action == "offline-expired")
+            {
+                try { await delayed.RestoreAsync(); }
+                catch (IOException) when (delayed.Active == null && delayed.HasQueuedRelease &&
+                    calls == 0 && events.Contains("rollback-unavailable")) { return; }
+                throw new Exception("Promoted an offline candidate without a valid baseline");
+            }
+            if (action.StartsWith("blocked-"))
+            {
+                var state = JsonUtility.FromJson<ReleaseSelection>(File.ReadAllText(Path.Combine(root, "release-selection.json")));
+                var path = Path.Combine(root, state.active.id, action.Substring(8));
+                using var busy = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                try { await delayed.UpdateAsync(url); }
+                catch (IOException) when (calls == 0 && delayed.HasQueuedRelease &&
+                    events.Contains("rollback-unavailable")) { return; }
+                throw new Exception("Unreadable rollback baseline was ignored");
+            }
+            if (action.StartsWith("dialog-"))
+            {
+                using var cancel = new CancellationTokenSource();
+                bool review = action.Contains("review"), external = action.Contains("cancel");
+                var pending = new TaskCompletionSource<bool>();
+                async Task<PlanDecision> Decide()
+                {
+                    await WaitForUI();
+                    return PlanDecision.CleanRetiredAndProceed;
+                }
+                Task<bool> WaitForUI()
+                {
+                    if (external) cancel.CancelAfter(30);
+                    return pending.Task;
+                }
+                var opts = new UpdateOptions { SessionTimeoutSeconds = external ? 20 : 1 };
+                if (review) opts.ReviewPlan = (_, ct) => Decide();
+                else opts.Confirm = (_, __, ct) => WaitForUI();
+                var operation = delayed.UpdateAsync(url, opts, cancel.Token);
+                try
+                {
+                    if (await Task.WhenAny(operation, Task.Delay(4500)) != operation)
+                        throw new Exception("A lost dialog held the writer");
+                    await operation;
+                    throw new Exception("Late decision accepted");
+                }
+                catch (IOException ex) when (!external && ex.InnerException is TimeoutException) { }
+                catch (OperationCanceledException) when (external && cancel.IsCancellationRequested) { }
+                finally { pending.TrySetResult(true); }
+                if (calls != 0 || delayed.Active != null || await delayed.RestoreAsync())
+                    throw new Exception("Abandoned dialog changed the selection");
+                if (await delayed.UpdateAsync(url) != UpdateStatus.Installed || calls != 1)
+                    throw new Exception("Writer was not released");
+                delayed.ConfirmHealthy();
+                return;
+            }
+            if (action.StartsWith("poll-"))
+            {
+                if (await delayed.UpdateAsync(url) != UpdateStatus.NextLaunch) throw new Exception("Not queued");
+                delayed.ConfirmHealthy();
+                var state = JsonUtility.FromJson<ReleaseSelection>(File.ReadAllText(Path.Combine(root, "release-selection.json")));
+                string path = Path.Combine(root, state.queued.id, "table", "x");
+                if (action.Contains("locked"))
+                {
+                    using var busy = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    if (await delayed.UpdateAsync(url) != UpdateStatus.Declined || !delayed.HasQueuedRelease ||
+                        !events.Contains("queue-deferred")) throw new Exception("Temporary failure not deferred");
+                    return;
+                }
+                if (action.Contains("cached") && await delayed.UpdateAsync(url) != UpdateStatus.NextLaunch)
+                    throw new Exception("Cannot prime queue");
+                if (action.Contains("missing")) File.Delete(path);
+                if (action.Contains("corrupt"))
+                {
+                    File.WriteAllText(path, "xx");
+                    File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+                }
+                if (action.Contains("renew")) File.Copy(Path.Combine(root, "new.json"), Path.Combine(root, "signed.json"), true);
+                if (await delayed.UpdateAsync(url) != UpdateStatus.NextLaunch ||
+                    await delayed.UpdateAsync(url) != UpdateStatus.NextLaunch) throw new Exception("Queue not ready");
+                bool damage = action.Contains("missing") || action.Contains("corrupt");
+                if (events.Count(e => e == "transfer") != (damage ? 2 : 1) ||
+                    events.Contains("candidate-rejected") != damage || calls != 1)
+                    throw new Exception("Wrong queue recovery");
+                if (action.Contains("renew") && !damage && events.Count(e => e == "renewed") != 1)
+                    throw new Exception("Expected a single queue renewal");
+                return;
+            }
             if (action == "same-process-missing")
             {
                 if (await delayed.UpdateAsync(url) != UpdateStatus.NextLaunch) throw new Exception("Not queued");
@@ -231,6 +316,23 @@ internal sealed class CandidateProbe : IDisposable
             }, null, policy);
         manager.ClassifyFactoryError = error => error is InvalidOperationException
             ? ReleaseFailureKind.RuntimeInitialization : ReleaseFailureKind.Unknown;
+        if (phase == "manager-strict")
+        {
+            if (!policy.requireRollback || !await manager.RestoreAsync()) throw new Exception("Missing v1");
+            var original = manager.Active;
+            string path = Path.Combine(original.Files.DirectoryFor("table"), "x");
+            FileStream busy = null;
+            try
+            {
+                // Acquire only after planning has finished reading v1 as a download seed.
+                await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json"),
+                    groupReady: (_, _) => busy = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None));
+            }
+            catch (IOException e) when (busy != null && manager.Active == original &&
+                e.Message.Contains("Cannot verify rollback baseline")) { return; }
+            finally { busy?.Dispose(); }
+            throw new Exception("Strict upgrade without an accessible v1");
+        }
         if (phase == "manager-unavailable")
         {
             if (await manager.UpdateAsync(new Uri("https://fixture.invalid/signed.json")) != UpdateStatus.NoUsableRelease ||

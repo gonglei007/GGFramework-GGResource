@@ -24,6 +24,8 @@ namespace GGFramework.GGHotUpdate
         public long minimumSequence;
         // A fresh verified response is required in each manager before local recovery.
         public bool requireOnline;
+        // Require a confirmed, restorable local version before replacing an existing selection.
+        public bool requireRollback;
     }
 
     [Serializable]
@@ -245,6 +247,7 @@ namespace GGFramework.GGHotUpdate
             intentWritten = false;
         }
 
+        internal bool RequireRollback => policy.requireRollback;
         internal bool NeedsOnline => policy.requireOnline && !authorized;
         private bool authorized;
 
