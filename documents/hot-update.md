@@ -4,6 +4,35 @@
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 
+## I4-01 下载前审核
+
+本节对应 preview.12 之后的源码，旧标签没有 `ReviewPlan`。安装时将运行时、Editor 及所选适配器固定在同一提交。[Demo 启动示例](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)使用同一份计划决定是否清理。
+
+```csharp
+var options = new UpdateOptions { ReserveBytes = 16L * 1024 * 1024 };
+options.ReviewPlan = (plan, token) =>
+{
+    token.ThrowIfCancellationRequested();
+    var choice = plan.ShortfallBytes == 0 ? PlanDecision.Proceed
+        : plan.ReclaimableBytes >= plan.ShortfallBytes ? PlanDecision.CleanRetiredAndProceed
+        : PlanDecision.Decline;
+    return Task.FromResult(choice);
+};
+var status = await manager.UpdateAsync(endpoint, options, cancellationToken);
+```
+
+仅在需要准备安装时回调。描述符与各组清单已校验，尚未请求资源正文。直接复用当前版本或已入队版本时不会触发。旧的 `Confirm` 仍只在有缺失对象时调用，任一拒绝均返回 `Declined`。未设置审核时保留原有兼容路径。启用审核要求清单和所选压缩包都有明确长度。
+
+| 计划字段 | 读法 |
+| --- | --- |
+| `Files` | 按组和相对路径对比已验证的安装清单。区分新增、修改、未变、移除，来源另列已有文件、缓存、散文件或压缩包。首次安装或基线未通过校验时按新增计算。移除仅表示新目录不再复制该路径。 |
+| `MissingObjects / DownloadBytes` | 缺失对象按摘要去重。首选传输量扣除可续传前缀，不含清单、重试、压缩包降级或源站忽略 Range 带来的额外流量。 |
+| `RequiredBytes` | 新增空间预算为完整安装副本（别名逐路径计算）+ 暂存对象及压缩包增量 + `ReserveBytes`。解压与安装错峰，复用较大的工作空间。预留量应覆盖目录、元数据、文件系统分配等开销。已安装版占用已反映在剩余空间中。 |
+| `AvailableBytes / ShortfallBytes` | 以缓存所在卷实际余量计算缺口。等待策略或确认后复测。容量不足抛出 `IOException`，不发起正文请求。 |
+| `Retired / ReclaimableBytes` | 只列出可回收的安装目录 ID 和逻辑字节估计。单组客户端、未确认或仅内存恢复的版本不提供提前清理。 |
+
+只有显式选择 `CleanRetiredAndProceed` 才在本轮传输前清理审核过的目录。写锁下复核内存、主记录和镜像的活动、上一版及排队指针，跳过未完成、非自有、有链接或大小变化的目录。不能读取指针时停止清理。清理后按实测余量决定能否继续，已清理的退役目录不会因后续取消而恢复。正常启动的中断恢复及健康提交后的旧版回收仍独立执行。GGNetwork 继续负责传输，取消后等待写入结束并清理本次候选，已验证的缓存和可续传前缀按缓存策略保留。
+
 ## preview.12 远端验收
 
 2026-12-30，Windows / Unity 6000.7.0f1。`main` 上两次 Unity Regression 均通过，`results.json` 中的两个阶段均无跳过项。发布工具和共享 CI 的测试在 Unity 之外运行。

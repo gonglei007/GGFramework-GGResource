@@ -62,6 +62,8 @@ namespace GGFramework.GGHotUpdate
             else text = await Text(Paths(group.Mirrors, info.plistName), info.plistName, digest);
             group.Files = ContentFile.Parse(text, options.AllowLegacyMd5);
             group.Manifest = text;
+            if (options.ReviewPlan != null && group.Files.Any(f => f.length < 0))
+                throw new InvalidDataException("A reviewed manifest requires file lengths");
             group.Size = group.Files.Sum(f => Math.Max(0, f.length));
             if (group.Size > options.MaxBytes) throw new InvalidDataException("Release exceeds size limit");
             foreach (var file in group.Files)
@@ -115,6 +117,79 @@ namespace GGFramework.GGHotUpdate
             return part.Exists && part.Length < length ? length - part.Length : length;
         }
 
+        internal ReleaseCatalog Baseline;
+        internal ReleaseSetStore Storage;
+        internal ReleaseSelection Selection;
+
+        private List<PlannedFile> Describe(Group[] groups, UpdateResult single)
+        {
+            var changes = new List<PlannedFile>();
+            foreach (var g in groups)
+            {
+                string name = g.Info.group;
+                int index = Baseline == null ? -1 : Array.FindIndex(Baseline.release.groups, x => x.group == name);
+                var files = index < 0 ? single?.Selected?.Manifest.files : Baseline.contents[index].files;
+                var old = (files ?? Array.Empty<ContentFile>()).ToDictionary(f => f.path, StringComparer.Ordinal);
+                foreach (var file in g.Files)
+                {
+                    token.ThrowIfCancellationRequested();
+                    old.TryGetValue(file.path, out var prior);
+                    old.Remove(file.path);
+                    var source = g.Local.TryGetValue(file.path, out string path)
+                        ? (path == Blob(file) ? FileSource.Cache : FileSource.Installed)
+                        : (g.Archive == null ? FileSource.Download : FileSource.Archive);
+                    changes.Add(new PlannedFile(name, prior, file, source));
+                }
+                foreach (var removed in old.Values)
+                    changes.Add(new PlannedFile(name, removed, null, FileSource.None));
+            }
+            return changes;
+        }
+
+        private long Available()
+        {
+            long bytes = options.AvailableBytes != null ? options.AvailableBytes(cache) : FreeBytes(cache);
+            return bytes >= 0 ? bytes : throw new IOException("Unknown disk capacity");
+        }
+
+        private async Task<bool> Approve(Group[] groups, UpdateResult single, int missing, long installed, long staging)
+        {
+            long reserve = options.ReserveBytes;
+            long required = checked(installed + staging + reserve);
+            long download = unknown ? -1 : planned;
+            var review = options.ReviewPlan;
+            var decision = PlanDecision.Proceed;
+            ReleasePlan plan = null;
+            if (review != null)
+            {
+                var files = await Task.Run(() => Describe(groups, single), token);
+                var retired = Storage == null ? new List<RetiredInstallation>() :
+                    await Task.Run(() => Storage.Retired(Selection, token), token);
+                plan = new ReleasePlan(files, retired, missing, download, installed, staging, reserve, Available());
+                decision = await review(plan, token);
+                token.ThrowIfCancellationRequested();
+                if (decision != PlanDecision.Proceed && decision != PlanDecision.CleanRetiredAndProceed)
+                    return false;
+            }
+
+            bool clean = decision == PlanDecision.CleanRetiredAndProceed && plan.Retired.Count > 0;
+            var confirm = missing == 0 ? null : options.Confirm;
+            if (!clean && Available() < required) throw new IOException("Insufficient disk space for release");
+            token.ThrowIfCancellationRequested();
+            if (confirm != null && !await confirm(missing, download, token))
+            {
+                token.ThrowIfCancellationRequested();
+                return false;
+            }
+            token.ThrowIfCancellationRequested();
+            if (clean)
+                await Task.Run(() => Storage.CleanRetired(Selection, plan.Retired, token), token);
+            // Never add logical file sizes to available capacity. A dialog may also have stayed open.
+            if ((clean || confirm != null) && Available() < required)
+                throw new IOException("Insufficient disk space for release");
+            return true;
+        }
+
         // All callbacks except the byte-counter run on the caller's Unity synchronization context.
         internal Task<Installation[]> Prepare(ReleaseInfo[] release, string directory,
             Func<string, string> source, Func<string, string> previous, UpdateResult single,
@@ -141,11 +216,13 @@ namespace GGFramework.GGHotUpdate
                 return null;
             }
 
+            // Execute publishes archives before loose files. Account for shared objects
+            // in that same order even if a loose group appears first in the descriptor.
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             long installed = groups.Sum(g => g.Size), staging = 0, extraction = 0;
             if (installed > options.MaxSetBytes) throw new InvalidDataException("Release set exceeds size limit");
             int missing = 0;
-            foreach (var g in groups)
+            foreach (var g in groups.OrderByDescending(g => g.Archive != null))
             {
                 foreach (var file in g.Missing)
                 {
@@ -165,14 +242,11 @@ namespace GGFramework.GGHotUpdate
                     extraction = Math.Max(extraction, g.Missing.Sum(f => Math.Max(0, f.length)));
                 }
             }
-            long required = checked(Math.Max(installed, extraction) + staging + options.ReserveBytes);
-            long free = options.AvailableBytes != null ? options.AvailableBytes(cache) : FreeBytes(cache);
-            if (free < required) throw new IOException("Insufficient disk space for release");
-            token.ThrowIfCancellationRequested();
-            if (missing != 0 && options.Confirm != null &&
-                !await options.Confirm(missing, unknown ? -1 : planned, token))
+            // Extraction and installation do not overlap. Keep the larger workspace.
+            if (options.ReviewPlan != null && unknown)
+                throw new InvalidDataException("A reviewed release requires declared payload sizes");
+            if (!await Approve(groups, single, missing, Math.Max(installed, extraction), staging))
             {
-                token.ThrowIfCancellationRequested();
                 if (single != null) single.Status = UpdateStatus.Declined;
                 return null;
             }

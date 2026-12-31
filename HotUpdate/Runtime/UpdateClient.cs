@@ -43,6 +43,8 @@ namespace GGFramework.GGHotUpdate
         public bool PreferFullArchive;
         public Func<string, long> AvailableBytes;
         public Action<DownloadProgress> TransferProgress;
+        // Optional policy hook after verified manifests and before legacy confirmation.
+        public Func<ReleasePlan, CancellationToken, Task<PlanDecision>> ReviewPlan;
         public Func<int, long, CancellationToken, Task<bool>> Confirm;
         public Action<string, int, int> Progress;
         public Func<ReleaseInfo, bool> Authorize;

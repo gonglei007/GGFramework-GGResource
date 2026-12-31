@@ -163,13 +163,7 @@ namespace GGFramework.GGHotUpdate
         // durable records and the in-memory fallback. On read errors, defer cleanup.
         internal void RecoverPending(ReleaseSelection current, CancellationToken token)
         {
-            var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var record in new[] { current, Read(false), Read(true) })
-            {
-                if (record?.queued != null) keep.Add(record.queued.id);
-                if (record?.active != null) keep.Add(record.active.id);
-                if (record?.previous != null) keep.Add(record.previous.id);
-            }
+            var keep = ProtectedIds(current);
             foreach (string dir in Directory.EnumerateDirectories(root))
             {
                 token.ThrowIfCancellationRequested();
@@ -187,18 +181,79 @@ namespace GGFramework.GGHotUpdate
         internal void MarkCommitted(ReleaseSelection keep) =>
             File.Delete(Path.Combine(PathFor(keep.active), ".gg-pending"));
 
-        // Only delete directories marked by this version of the installer, never preview.2/3 or user folders.
+        private HashSet<string> ProtectedIds(ReleaseSelection current)
+        {
+            var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var record in new[] { current, Read(false), Read(true) })
+            {
+                if (record?.queued != null) keep.Add(record.queued.id);
+                if (record?.active != null) keep.Add(record.active.id);
+                if (record?.previous != null) keep.Add(record.previous.id);
+            }
+            return keep;
+        }
+
+        // Never follow links or count a pending installation as retired. Logical
+        // lengths are only an estimate. The caller always measures free space again.
+        private static long? OwnedBytes(string dir, string id, CancellationToken token)
+        {
+            var rootInfo = new DirectoryInfo(dir);
+            if (!rootInfo.Exists || (rootInfo.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+            var marker = new FileInfo(Path.Combine(dir, ".gg-owned"));
+            if (!marker.Exists || (marker.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                marker.Length != id.Length || File.ReadAllText(marker.FullName) != id) return null;
+            var stack = new Stack<DirectoryInfo>();
+            stack.Push(rootInfo);
+            long bytes = 0;
+            while (stack.Count != 0)
+            {
+                foreach (var item in stack.Pop().EnumerateFileSystemInfos())
+                {
+                    token.ThrowIfCancellationRequested();
+                    if ((item.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                        string.Equals(item.Name, ".gg-pending", StringComparison.OrdinalIgnoreCase)) return null;
+                    if (item is DirectoryInfo child) stack.Push(child);
+                    else bytes = checked(bytes + ((FileInfo)item).Length);
+                }
+            }
+            return bytes;
+        }
+
+        internal List<RetiredInstallation> Retired(ReleaseSelection current, CancellationToken token)
+        {
+            var result = new List<RetiredInstallation>();
+            if (current?.active == null) return result;
+            var keep = ProtectedIds(current);
+            foreach (var dir in Directory.EnumerateDirectories(root))
+            {
+                token.ThrowIfCancellationRequested();
+                string id = Path.GetFileName(dir);
+                if (!Guid.TryParseExact(id, "N", out _) || keep.Contains(id)) continue;
+                var bytes = OwnedBytes(dir, id, token);
+                if (bytes.HasValue) result.Add(new RetiredInstallation(id, bytes.Value));
+            }
+            return result;
+        }
+
+        internal void CleanRetired(ReleaseSelection current, IReadOnlyList<RetiredInstallation> approved,
+            CancellationToken token)
+        {
+            var keep = ProtectedIds(current);
+            foreach (var item in approved)
+            {
+                token.ThrowIfCancellationRequested();
+                if (keep.Contains(item.Id)) continue;
+                string path = Path.Combine(root, item.Id);
+                if (OwnedBytes(path, item.Id, token) == item.Bytes)
+                    Directory.Delete(path, true);
+            }
+        }
+
         internal void Prune(ReleaseSelection keep)
         {
             MarkCommitted(keep);
-            foreach (string path in Directory.EnumerateDirectories(root))
-            {
-                string id = Path.GetFileName(path);
-                if (!Guid.TryParseExact(id, "N", out _) || id == keep.queued?.id || id == keep.active.id || id == keep.previous?.id ||
-                    (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) continue;
-                string marker = Path.Combine(path, ".gg-owned");
-                if (File.Exists(marker) && File.ReadAllText(marker) == id) Directory.Delete(path, true);
-            }
+            foreach (var item in Retired(keep, default))
+                Directory.Delete(Path.Combine(root, item.Id), true);
         }
 
         internal FileStream Acquire() => new FileStream(selection + ".writer", FileMode.OpenOrCreate,

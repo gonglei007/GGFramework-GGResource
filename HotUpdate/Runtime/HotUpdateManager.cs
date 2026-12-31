@@ -536,6 +536,7 @@ namespace GGFramework.GGHotUpdate
                     }
                     SupersedeQueue(token);
                 }
+                ReleaseCatalog baseline = null;
                 var previous = Active == null ? await RetainedPointer(token) : selection.active;
                 if (Active != null)
                 {
@@ -549,6 +550,7 @@ namespace GGFramework.GGHotUpdate
                         if (safety == null || e is InvalidDataException) previous = selection.previous;
                         else Report("rollback-retained", Active.Files.Version, "temporary-read");
                     }
+                    baseline = local;
                     bool sameVersion = local != null && Active.Files.Version == release.version;
                     if (sameVersion && !release.groups.All(g => local.release.groups.Any(old => old.group == g.group &&
                         old.version == g.version && old.manifestSha256 == g.manifestSha256)))
@@ -580,6 +582,17 @@ namespace GGFramework.GGHotUpdate
                 store.Begin(next);
                 try
                 {
+                    if (o.ReviewPlan != null)
+                    {
+                        session.Baseline = baseline;
+                        // Unconfirmed or memory-only choices must not authorize early pruning.
+                        if (Active != null && !IsMemoryOnly && PersistenceError == null &&
+                            (safety == null || safety.Healthy(Active.Files.Version)))
+                        {
+                            session.Storage = store;
+                            session.Selection = selection;
+                        }
+                    }
                     var contents = await session.Prepare(release.groups, dir,
                         g => Active?.Files.DirectoryFor(g) ?? (o.SeedDirectory == null ? null : Path.Combine(o.SeedDirectory, g)),
                         g => Active?.Files.GroupVersion(g), null, groupReady);
