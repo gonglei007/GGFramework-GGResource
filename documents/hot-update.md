@@ -1,6 +1,8 @@
 # GGHotUpdate、GGLua 与发布工具
 
-[preview.12 预发布版 · 可选运行时、签名契约与跨重启回滚](runtime-adapters.md)。下文 preview.10 标签仍为上一版发布示例。
+**preview.13** 加强不可逆加载失败隔离、稳定版授权续签、候选自愈和历史主包契约校验。联调前阅读[升级与故障演练](protected-release.md#preview13-升级前检查)。
+
+[preview.13 预发布版 · 可选运行时、签名契约与跨重启回滚](runtime-adapters.md)。下文 preview.10 标签仍为历史发布示例。
 
 [热更新交互架构图](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html) · [文件校验失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#digest) · [Lua 候选虚拟机加载失败](https://gonglei007.github.io/GGFramework-Docs/architecture/hot-update-architecture.html#syntax) · [Demo 验证步骤](https://github.com/gonglei007/GGFramework-Demo/blob/main/documents/hot-release.md)
 

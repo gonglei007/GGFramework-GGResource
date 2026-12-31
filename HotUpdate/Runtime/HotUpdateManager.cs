@@ -41,6 +41,11 @@ namespace GGFramework.GGHotUpdate
         private ReleaseFailureKind Classify(Exception error, CancellationToken token)
         {
             if (token.IsCancellationRequested || error is OperationCanceledException) return ReleaseFailureKind.Cancelled;
+            // FileLoadException derives from IOException. Once code is resident a loader
+            // rejection is not a recoverable disk read and must charge this candidate.
+            if (binding?.RequiresRestart == true &&
+                (error is FileLoadException || error is FileNotFoundException || error is BadImageFormatException))
+                return ReleaseFailureKind.RuntimeInitialization;
             if (error is UnauthorizedAccessException) return ReleaseFailureKind.Authorization;
             if (error is InvalidDataException) return ReleaseFailureKind.InvalidContent;
             if (error is IOException) return ReleaseFailureKind.Storage;
@@ -192,34 +197,113 @@ namespace GGFramework.GGHotUpdate
             return data;
         }
 
-        private async Task<bool> RestoreCore(CancellationToken token, string onlineTarget = null, string proof = null)
+        // A publisher conflict must never take the local-corruption path, which
+        // retires the candidate. Make this check before writing any new proof.
+        private void CheckIdentity(ReleaseSet saved, ReleaseSet offered)
+        {
+            if (offered == null || saved.version != offered.version ||
+                JsonUtility.ToJson(saved) == JsonUtility.ToJson(offered)) return;
+            Report("identity-conflict", saved.version, "descriptor");
+            throw new InvalidDataException("A published release ID cannot be reused: " + saved.version);
+        }
+
+        // Do not require a still-valid OLD proof to rotate a key or renew a stable
+        // lane. Verify the signed descriptor and every installed byte against the
+        // accepted grant, then persist it before any promotion can retire the VM.
+        private async Task RefreshInstalled(ReleasePointer pointer, ReleaseSet target, ReleaseSet stable,
+            string proof, CancellationToken token)
+        {
+            if (pointer == null) return;
+            ReleaseCatalog local;
+            try { local = await Task.Run(() => store.ReadCatalog(pointer), token); }
+            catch (Exception error) when (ReleaseSetStore.IsRecoverable(error))
+            {
+                // Normal startup handles damaged copies and temporary read errors.
+                return;
+            }
+            CheckIdentity(local.release, target);
+            CheckIdentity(local.release, stable);
+            var id = local.release.version;
+            if ((target?.version != id && stable?.version != id) || safety.Blocked(id) ||
+                !Authorized(local.release)) return;
+            bool changed;
+            try
+            {
+                changed = await Task.Run(() =>
+                {
+                    if (SavedProof(pointer, local) == proof) return false;
+                    Verify(pointer, token, proof);
+                    return true;
+                }, token);
+            }
+            catch (InvalidDataException) { return; } // Never renew damaged content.
+            if (!changed) return;
+            await SaveProof(pointer, proof, token);
+            Report("renewed", id);
+        }
+
+        private async Task<ReleaseCatalog> ReadQueue(CancellationToken token)
+        {
+            try { return await Task.Run(() => store.ReadCatalog(selection.queued), token); }
+            catch (Exception error) when (error is InvalidDataException || error is FileNotFoundException ||
+                error is DirectoryNotFoundException)
+            {
+                RecoveryError = error;
+                SaveQueue(null, token);
+                Report("candidate-rejected", null, "missing-or-invalid-catalog");
+            }
+            catch (Exception error) when (ReleaseSetStore.IsStorageError(error))
+            {
+                RecoveryError = error;
+                queuedReadDeferred = true;
+                Report("queue-deferred", null, "storage");
+            }
+            return null;
+        }
+
+        private async Task<bool> RestoreCore(CancellationToken token, ReleaseSet onlineTarget = null,
+            string proof = null, ReleaseSet stable = null)
         {
             token.ThrowIfCancellationRequested();
             safety?.EnsureDurable();
             if (safety?.NeedsOnline == true) return false;
+            Commit commit = Commit.None;
+            if (Active == null)
+            {
+                selection = ReadSelection(out commit);
+                try { await Task.Run(() => store.RecoverPending(selection, token), token); }
+                catch (Exception error) when (ReleaseSetStore.IsRecoverable(error)) { LastCleanupError = error; }
+                if (selection.active == null) return false;
+            }
+            if (proof != null && commit != Commit.MemoryOnly && !IsMemoryOnly)
+            {
+                if (HasQueuedRelease && Delayed)
+                {
+                    var queued = await ReadQueue(token);
+                    if (queued != null)
+                    {
+                        CheckIdentity(queued.release, onlineTarget);
+                        CheckIdentity(queued.release, stable);
+                        if (queued.release.version != onlineTarget?.version) SupersedeQueue(token);
+                    }
+                }
+                await RefreshInstalled(selection.active, onlineTarget, stable, proof, token);
+                await RefreshInstalled(selection.previous, onlineTarget, stable, proof, token);
+            }
             if (Active != null) return true;
-            selection = ReadSelection(out var commit);
-            try { await Task.Run(() => store.RecoverPending(selection, token), token); }
-            catch (Exception error) when (ReleaseSetStore.IsRecoverable(error)) { LastCleanupError = error; }
-            if (selection.active == null) return false;
             if (selection.queued != null && commit != Commit.MemoryOnly && Delayed &&
-                selection.queuedBy != RuntimeBinding.Launch)
+                !queuedReadDeferred && selection.queuedBy != RuntimeBinding.Launch)
             {
                 var queued = selection.queued;
                 try
                 {
-                    if (onlineTarget != null && store.ReadCatalog(queued).release.version != onlineTarget)
-                        SupersedeQueue(token);
-                    else
+                    var next = await VerifyQueue(proof, token);
+                    if (Authorized(next.release))
                     {
-                        var next = await VerifyQueue(proof, token);
-                        if (Authorized(next.release))
-                        {
-                            await Activate(queued, selection.active, Commit.Required, token);
-                            return true;
-                        }
-                        SupersedeQueue(token);
+                        await Activate(queued, selection.active, Commit.Required, token);
+                        return true;
                     }
+                    SupersedeQueue(token);
                 }
                 catch (InvalidDataException error)
                 {
@@ -377,11 +461,11 @@ namespace GGFramework.GGHotUpdate
                 if (o.AllowLegacyMd5 || string.IsNullOrEmpty(signedGrant) ||
                     System.Text.Encoding.UTF8.GetByteCount(signedGrant) > o.MetadataBytes)
                     throw new InvalidDataException("Invalid bootstrap settings or proof");
-                if (o.Authorize != null) updatePolicy = o.Authorize;
                 token.ThrowIfCancellationRequested();
                 ReleaseSet release;
                 try { release = safety.Bootstrap(signedGrant); }
                 catch (ReleaseSafety.ScopeMismatch) { return false; }
+                if (o.Authorize != null) updatePolicy = o.Authorize;
                 if (!store.Accepts(release) || !Authorized(release)) return false;
                 if (await RestoreCore(token)) return false;
                 if (repair)
@@ -484,7 +568,7 @@ namespace GGFramework.GGHotUpdate
                         Active = null;
                         Close(revoked.Runtime);
                     }
-                    await RestoreCore(token, eligible ? release.version : "", eligible ? json : null);
+                    await RestoreCore(token, eligible ? release : null, json, stable);
                     if (queuedReadDeferred && Active != null) return UpdateStatus.Declined;
                     if (HasQueuedRelease && !IsMemoryOnly && !eligible) SupersedeQueue(token);
                     if (eligible && Active != null && safety.Suspend(Active.Files.Version))
@@ -524,17 +608,17 @@ namespace GGFramework.GGHotUpdate
 
                 if (HasQueuedRelease && !IsMemoryOnly && Active != null)
                 {
-                    var saved = store.ReadCatalog(selection.queued);
-                    if (saved.release.version == release.version)
+                    var saved = await ReadQueue(token);
+                    if (queuedReadDeferred) return UpdateStatus.Declined;
+                    if (saved?.release.version == release.version)
                     {
-                        if (JsonUtility.ToJson(saved.release) != JsonUtility.ToJson(release))
-                            throw new InvalidDataException("A queued release ID cannot be reused");
+                        CheckIdentity(saved.release, release);
                         if (safety != null && saved.proof != json)
                             await VerifyQueue(json, token);
                         Report("queue-reused", release.version);
                         return binding.Mode == ActivationMode.NextLaunch ? UpdateStatus.NextLaunch : UpdateStatus.RestartRequired;
                     }
-                    SupersedeQueue(token);
+                    if (HasQueuedRelease) SupersedeQueue(token);
                 }
                 ReleaseCatalog baseline = null;
                 var previous = Active == null ? await RetainedPointer(token) : selection.active;
@@ -684,17 +768,18 @@ namespace GGFramework.GGHotUpdate
             return null;
         }
 
+        private string SavedProof(ReleasePointer pointer, ReleaseCatalog catalog)
+        {
+            try { return File.ReadAllText(Path.Combine(store.PathFor(pointer), ".grant")); }
+            catch (FileNotFoundException) { return catalog.proof; }
+        }
+
         private ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token, string renewal = null)
         {
             var catalog = store.Verify(pointer, token);
             if (safety != null)
             {
-                if (renewal != null) catalog.proof = renewal;
-                else
-                {
-                    try { catalog.proof = File.ReadAllText(Path.Combine(store.PathFor(pointer), ".grant")); }
-                    catch (FileNotFoundException) { /* No renewal. Use the original signed catalog. */ }
-                }
+                catalog.proof = renewal ?? SavedProof(pointer, catalog);
                 safety.VerifySaved(catalog);
                 for (int i = 0; i < catalog.contents.Length; i++)
                 {

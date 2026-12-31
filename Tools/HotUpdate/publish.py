@@ -285,7 +285,8 @@ def publish_protected(root, version, origin, *, clients, groups, initialize=Fals
         if origin is None:
             return issue()[0].read_bytes()
         # Keep legacy pointers separate. Both endpoints live beside the same relative group URLs.
-        upload_plan(objects, selected, "release-sets/protected.json", origin, options,
+        upload_plan(objects, selected, "release-sets/protected.json", origin,
+                    dict(options, contract=runtime_contract(release)),
                     initialize, recover_sha256, previous_public_key, issue, check_time)
         signed = signed_path.read_bytes()
         if edge_urls:
@@ -367,6 +368,10 @@ def upload_plan(objects, selected, current, origin, protection=None, initialize=
                 if hashlib.sha256(raw).hexdigest() != digest_value:
                     raise RuntimeError("Publication changed while verifying history")
                 prior = verified_prior(raw, protection, previous_public_key)
+                # Check both checkpoint and public pointer, including recovery and key rotation.
+                # No immutable object or mutable pointer has been uploaded at this point.
+                if runtime_contract(prior["release"]) != protection["contract"]:
+                    raise ValueError("Player contract changed. Publish to a separate origin prefix")
                 immutable = f"release-sets/grants/{prior['sequence']}.json"
                 recorded, _, checksum = origin.request("GET", immutable)
                 if recorded != 200 or checksum != digest_value:

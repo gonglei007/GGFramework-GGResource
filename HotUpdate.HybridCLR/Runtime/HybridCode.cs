@@ -61,10 +61,15 @@ namespace GGFramework.GGHotUpdate
                 Assembly last = null;
                 foreach (string name in names)
                 {
-                    last = Assembly.Load(File.ReadAllBytes(FileFor(files, name)));
+                    var bytes = File.ReadAllBytes(FileFor(files, name));
+                    // IO thrown by the CLR while binding this in-memory image is a load
+                    // failure. Keep real filesystem access outside the loader catch.
+                    try { last = Assembly.Load(bytes); }
+                    catch (IOException error) { throw new InvalidDataException("Cannot bind " + name, error); }
                     if (last.GetName().Name != name) throw new InvalidDataException("Incorrect assembly identity");
                 }
-                return new HybridSession(last.GetType(entry, true));
+                try { return new HybridSession(last.GetType(entry, true)); }
+                catch (IOException error) { throw new InvalidDataException("Cannot resolve " + entry, error); }
             }
             catch (Exception ex) when (!(ex is IOException) && !(ex is UnauthorizedAccessException))
             {

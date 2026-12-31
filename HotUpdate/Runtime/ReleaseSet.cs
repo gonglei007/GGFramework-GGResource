@@ -120,21 +120,31 @@ namespace GGFramework.GGHotUpdate
             BindingRecord existing;
             try { existing = ReadJson<BindingRecord>(file); }
             catch (FileNotFoundException) { existing = null; }
+            string scope = binding?.Scope ?? "unbound";
             if (existing != null)
             {
-                if (binding == null || existing.scope != binding.Scope)
+                if (existing.scope != scope)
                     throw new InvalidDataException("Different host contract. Use a separate installation root.");
                 return;
             }
-            if (binding == null) return;
-            // preview.11 has no binding marker. Adopt only an identifiable matching installation.
+            // A preview.11 root can be bound even without a marker. Inspect it before
+            // opening the journal, including when the host uses the legacy constructor.
             if (File.Exists(ReleaseSafety.PathFor(root)))
             {
-                var old = Read(false) ?? Read(true);
-                if (old == null || !binding.Matches(ReadCatalog(old.active).release))
-                    throw new InvalidDataException("Cannot adopt a different or unknown installation root");
+                ReleaseSelection old;
+                try { old = Read(false); }
+                catch (InvalidDataException) { old = Read(true); if (old == null) throw; }
+                old ??= Read(true);
+                if (old != null)
+                {
+                    var release = ReadCatalog(old.active).release;
+                    if (binding == null ? !string.IsNullOrEmpty(release.runtime) : !binding.Matches(release))
+                        throw new InvalidDataException("Cannot adopt a different installation root");
+                }
+                else if (binding != null)
+                    throw new InvalidDataException("Cannot adopt an unknown installation root");
             }
-            Replace(file, new BindingRecord { scope = binding.Scope }, default);
+            Replace(file, new BindingRecord { scope = scope }, default);
         }
 
         internal void RetireQueued(ReleasePointer old, ReleaseSelection keep)

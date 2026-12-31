@@ -1,4 +1,6 @@
-# GGHotUpdate preview.12 运行时接入
+# GGHotUpdate preview.13 运行时接入
+
+请统一使用 0.1.0-preview.13，按模式选装适配器。旧根和发布前缀的兼容条件见[升级前检查](protected-release.md#preview13-升级前检查)。
 
 同一应用先在构建时选择运行时，启动时用代码创建对应适配器。客户端不根据网络返回的字符串反射创建类型。旧的无绑定版本集继续用原构造函数，已绑定的版本集必须显式配置匹配的宿主。跨模式迁移建议使用新安装根和独立渠道前缀，并保留旧主包的回退内容。
 
@@ -8,14 +10,14 @@
 | ToLua | HotUpdate.ToLua、GGLua 以及项目自己的 ToLua 原生库和桥 | table、bundle、asset | 独立 VM 试算后立即切换，亦可延迟 |
 | HybridCLR 社区版 | HotUpdate.HybridCLR、com.code-philosophy.hybridclr 10.0.0 | table、bundle、code | NextLaunch 或 RestartRequired |
 
-四个发行包同步为 0.1.0-preview.12，编辑器另依赖 Mono.Cecil 1.11.6。继续显式提供 Transport preview.6 和 Versioning preview.1。新包目录为仓库根目录下的 `HotUpdate.ToLua` 和 `HotUpdate.HybridCLR`。在 UPM 选择 Install package from git URL，按需安装。
+当前已发布的四个包为 0.1.0-preview.13，编辑器另依赖 Mono.Cecil 1.11.6。继续显式提供 Transport preview.6 和 Versioning preview.1。新包目录为仓库根目录下的 `HotUpdate.ToLua` 和 `HotUpdate.HybridCLR`。在 UPM 选择 Install package from git URL，按需安装。
 
 | 包 | Git URL |
 | --- | --- |
-| GGHotUpdate | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.12` |
-| GGHotUpdate.Editor | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.12` |
-| GGHotUpdate.ToLua | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.ToLua#hotupdate-tolua-v0.1.0-preview.12` |
-| GGHotUpdate.HybridCLR | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.HybridCLR#hotupdate-hybridclr-v0.1.0-preview.12` |
+| GGHotUpdate | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate#hotupdate-v0.1.0-preview.13` |
+| GGHotUpdate.Editor | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.Editor#hotupdate-editor-v0.1.0-preview.13` |
+| GGHotUpdate.ToLua | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.ToLua#hotupdate-tolua-v0.1.0-preview.13` |
+| GGHotUpdate.HybridCLR | `https://github.com/gonglei007/GGFramework-GGResource.git?path=/HotUpdate.HybridCLR#hotupdate-hybridclr-v0.1.0-preview.13` |
 
 [包级回归记录](hot-update.md#preview12-远端验收)列出了两次 Unity Regression 的结果。[Demo 运行时矩阵](https://github.com/gonglei007/GGFramework-Demo/actions/runs/52763531967)分别检查主工程 ToLua、纯资源和 HybridCLR。Windows 验证实际运行，Android 验证 APK 内容和签名。
 

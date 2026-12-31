@@ -1,10 +1,10 @@
 {
   "name": "com.gonglei.ggframework.gghotupdate.tolua",
   "displayName": "GGHotUpdate ToLua",
-  "version": "0.1.0-preview.12",
+  "version": "0.1.0-preview.13",
   "unity": "6000.7",
   "dependencies": {
-    "com.gonglei.ggframework.gghotupdate": "0.1.0-preview.12",
+    "com.gonglei.ggframework.gghotupdate": "0.1.0-preview.13",
     "com.gonglei.ggframework.gglua": "0.1.0-preview.1"
   }
 }

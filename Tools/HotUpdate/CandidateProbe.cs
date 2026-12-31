@@ -8,6 +8,14 @@ internal sealed class CandidateProbe : IDisposable
 {
     public void Dispose() { }
 
+    private sealed class LoadProbe : RuntimeBinding
+    {
+        internal bool Loaded;
+        public override bool RequiresRestart => Loaded;
+        internal LoadProbe() : base("None", "matrix", ActivationMode.NextLaunch) { }
+        public override void Preflight(ReleaseView files) { }
+    }
+
     private static async Task VerifyRoute(string root, string mode)
     {
         int faults = 0;
@@ -56,15 +64,17 @@ internal sealed class CandidateProbe : IDisposable
         {
             var settings = JsonUtility.FromJson<ReleaseProtection>(File.ReadAllText(Path.Combine(root, "keys.json")));
             string action = phase.Substring("manager-next-".Length);
-            var binding = new ResourcesOnly("matrix", action.StartsWith("restart") ?
+            RuntimeBinding binding = new ResourcesOnly("matrix", action.StartsWith("restart") ?
                 ActivationMode.RestartRequired : ActivationMode.NextLaunch);
-            if (action == "wrong-root")
+            var loader = new LoadProbe();
+            if (action == "load") binding = loader;
+            if (action == "legacy" || action == "wrong-root")
             {
                 try
                 {
                     using var wrong = new HotUpdateManager<CandidateProbe>(root, "1.2.3", new[] { "table" },
                         (files, _) => throw new Exception("Unexpected startup"), null, settings, null,
-                        new ResourcesOnly("other", ActivationMode.NextLaunch));
+                        action == "legacy" ? null : new ResourcesOnly("other", ActivationMode.NextLaunch));
                 }
                 catch (InvalidDataException) { return; }
                 throw new Exception("Opened another host's protected root");
@@ -75,12 +85,71 @@ internal sealed class CandidateProbe : IDisposable
                 (files, _) =>
                 {
                     calls++;
+                    if (action == "load" && files.Version == "v2")
+                    {
+                        loader.Loaded = true;
+                        throw new FileLoadException("Fixture assembly cannot load");
+                    }
                     if (action == "fault" && files.Version == "v2")
                         throw new System.Reflection.TargetInvocationException(new Exception("invalid entry"));
                     if (action == "reject" && files.Version == "v2") throw new InvalidDataException("bad table");
                     return Task.FromResult(new CandidateProbe());
-                }, null, settings, e => events.Add(e.Stage), binding);
+                }, null, settings, e =>
+                {
+                    events.Add(e.Stage);
+                    if (action == "renew-kill" && e.Stage == "renewed" && e.Version == "v1")
+                        Environment.Exit(77);
+                }, binding);
             var url = new Uri("https://fixture.invalid/signed.json");
+            if (action == "renew-kill" || action == "renew-locked")
+            {
+                try { await delayed.UpdateAsync(url); }
+                catch (Exception e) when (action == "renew-locked" && ReleaseSetStore.IsStorageError(e) &&
+                    calls == 0 && delayed.HasQueuedRelease && delayed.Active == null) { return; }
+                throw new Exception("Promoted before rollback proof was durable");
+            }
+            if (action == "load")
+            {
+                try { await delayed.RestoreAsync(); }
+                catch (InvalidOperationException error) when (error.InnerException is InvalidDataException &&
+                    loader.Loaded && !delayed.HasQueuedRelease && delayed.Active == null &&
+                    events.Contains("factory-failed")) { return; }
+                throw new Exception("Expected isolated DLL failure");
+            }
+            if (action == "conflict")
+            {
+                try { await delayed.UpdateAsync(url); }
+                catch (InvalidDataException) when (calls == 0 && delayed.HasQueuedRelease &&
+                    !events.Contains("transfer") && events.Contains("identity-conflict")) { return; }
+                throw new Exception("Reused a release ID");
+            }
+            if (action == "withdrawn-back")
+            {
+                if (await delayed.UpdateAsync(url) != UpdateStatus.Current || delayed.Active.Files.Version != "v2")
+                    throw new Exception("Expected v2");
+                delayed.ConfirmHealthy();
+                try { await delayed.QueueRollbackAsync(); }
+                catch (InvalidDataException) when (!delayed.HasQueuedRelease) { return; }
+                throw new Exception("Restored a withdrawn baseline");
+            }
+            if (action == "stable-back")
+            {
+                if (await delayed.UpdateAsync(url) != UpdateStatus.Current || delayed.Active.Files.Version != "v2")
+                    throw new Exception("Expected v2");
+                delayed.ConfirmHealthy();
+                if (await delayed.QueueRollbackAsync() != UpdateStatus.NextLaunch) throw new Exception("No rollback");
+                return;
+            }
+            if (action == "same-process-missing")
+            {
+                if (await delayed.UpdateAsync(url) != UpdateStatus.NextLaunch) throw new Exception("Not queued");
+                delayed.ConfirmHealthy();
+                var saved = JsonUtility.FromJson<ReleaseSelection>(File.ReadAllText(Path.Combine(root, "release-selection.json")));
+                File.Delete(Path.Combine(root, saved.queued.id, ".catalog"));
+                if (await delayed.UpdateAsync(url) != UpdateStatus.NextLaunch || !delayed.HasQueuedRelease ||
+                    events.Count(e => e == "transfer") != 2) throw new Exception("Missing queue not repaired");
+                return;
+            }
             if (action == "mismatch")
             {
                 if (await delayed.UpdateAsync(url) != UpdateStatus.Incompatible || calls != 0 || delayed.Active != null)

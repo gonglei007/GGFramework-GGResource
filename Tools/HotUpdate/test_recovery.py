@@ -154,6 +154,127 @@ class ProcessRecoveryTests(unittest.TestCase):
         self.manager("next-online-back")
         self.manager("next-held-back")
 
+    def test_irreversible_file_load_rejects_then_quarantines(self):
+        self.queue()
+        for attempt in range(2):
+            self.manager("next-load")
+            self.manager("next-original")
+            journal = json.loads((self.root / "release-safety.json").read_bytes())
+            if attempt == 0:
+                self.assertIn({"version": "v2", "count": 1}, journal["failures"])
+                self.manager("next-queue")
+            else:
+                self.assertIn("v2", journal["denied"])
+
+    def test_missing_candidate_does_not_block_new_target(self):
+        for whole in (False, True):
+            self.setUp()
+            self.queue()
+            candidate = self.root / json.loads((self.root / "release-selection.json").read_bytes())["queued"]["id"]
+            if whole:
+                candidate.rename(candidate.with_suffix(".lost"))
+            else:
+                (candidate / ".catalog").unlink()
+            self.publish(self.root / "demo.pem", "v3", 3, runtime="None", host="matrix", activation="NextLaunch")
+            self.manager("next-queue")
+            new = json.loads((self.root / "release-selection.json").read_bytes())["queued"]
+            self.assertEqual(json.loads((self.root / new["id"] / ".catalog").read_bytes())["release"]["version"], "v3")
+
+    def test_missing_queue_during_poll(self):
+        _, key = self.create_policy()
+        fields = dict(runtime="None", host="matrix", activation="NextLaunch")
+        self.publish(key, "v1", 1, **fields)
+        self.manager("next-install")
+        self.publish(key, "v2", 2, **fields)
+        self.manager("next-same-process-missing")
+        self.manager("next-back")
+
+    def test_legacy_bound_root_refuses_unbound_before_charging_start(self):
+        self.queue()
+        marker = self.root / "release-binding.json"
+        marker.unlink()  # preview.11
+        state = [self.root / file for file in ("release-selection.json", "release-safety.json")]
+        before = [p.read_bytes() for p in state]
+        self.manager("next-legacy")
+        self.assertEqual(before, [p.read_bytes() for p in state])
+        self.assertFalse(marker.exists())
+        self.manager("next-back")
+        self.assertTrue(marker.exists())
+
+    def test_cold_same_id_different_manifest_keeps_queue(self):
+        self.queue()
+        selector = self.root / "release-selection.json"
+        before = selector.read_bytes()
+        key = self.root / "demo.pem"
+        self.publish(key, "v3", 3, runtime="None", host="matrix", activation="NextLaunch")
+        grant = self.payload()
+        grant["release"]["version"] = "v2"
+        self.issue(grant["release"], 4)
+        self.manager("next-conflict")
+        self.assertEqual(before, selector.read_bytes())
+        self.manager("next-back")
+
+    def payload(self):
+        return json.loads(base64.b64decode(json.loads((self.root / "signed.json").read_bytes())["payload"]))
+
+    def issue(self, release, sequence, stable=None, key_id="demo", revoked=None):
+        raw = sign_set(release, key=self.root / (key_id + ".pem"), key_id=key_id, channel="qa",
+                       platform="test", sequence=sequence, expires=int(time.time()) + 3600,
+                       revoked=revoked or ["old"], rollout=100, openssl=shutil.which("openssl"), stable=stable)
+        (self.root / "signed.json").write_bytes(raw)
+        return raw
+
+    def test_stable_renewal_before_promotion_and_after_rotation(self):
+        for rotated in (False, True):
+            self.setUp()
+            self.queue()
+            release = self.payload()["release"]
+            selector = self.root / "release-selection.json"
+            saved = json.loads(selector.read_bytes())
+            side = self.root / saved["active"]["id"] / ".grant"
+            baseline = json.loads((side.parent / ".catalog").read_bytes())["release"]
+            with patch("time.time", return_value=time.time() - 7200):
+                self.issue(baseline, 1)
+            side.write_bytes((self.root / "signed.json").read_bytes())
+            if rotated:
+                self.create_policy("new")
+            raw = self.issue(release, 4, baseline, "new" if rotated else "demo")
+            self.manager("next-stable-back")
+            self.assertEqual(raw, side.read_bytes())
+            self.manager("next-original")
+
+    def test_new_grant_cannot_renew_a_previously_withdrawn_baseline(self):
+        self.queue()
+        current = self.payload()["release"]
+        saved = json.loads((self.root / "release-selection.json").read_bytes())
+        base = self.root / saved["active"]["id"]
+        stable = json.loads((base / ".catalog").read_bytes())["release"]
+        self.issue(current, 3, revoked=["old", "v1"])
+        self.manager("next-withdrawn-back")
+        # Even an incorrectly issued subsequent grant cannot erase a learned withdrawal.
+        self.issue(current, 4, stable)
+        self.manager("next-withdrawn-back")
+        self.assertFalse((base / ".grant").exists())
+
+    def test_rollback_grant_write_failure_and_restart_after_renewal(self):
+        self.queue()
+        selection = self.root / "release-selection.json"
+        before = selection.read_bytes()
+        queue = json.loads(before)
+        base = self.root / queue["active"]["id"]
+        side = base / ".grant"
+        stable = json.loads((base / ".catalog").read_bytes())["release"]
+        new = self.issue(self.payload()["release"], 3, stable)
+        side.mkdir()
+        self.manager("next-renew-locked")
+        self.assertEqual(before, selection.read_bytes())
+        side.rmdir()
+        self.manager("next-renew-kill", 77)
+        self.assertEqual(new, side.read_bytes())
+        self.assertEqual(before, selection.read_bytes())
+        self.manager("next-stable-back")
+        self.manager("next-original")
+
     def test_delayed_poll_and_cancel(self):
         for mode, prefix in [("NextLaunch", ""), ("RestartRequired", "restart-")]:
             self.root = self.build / uuid.uuid4().hex

@@ -96,6 +96,26 @@ class ProtectedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_targets(release, clients, groups)
 
+    def test_origin_contract_is_pinned_across_publications(self):
+        openssl = shutil.which('openssl')
+        key = self.root.parent / 'contract.pem'
+        subprocess.run([openssl, 'genrsa', '-out', str(key), '2048'], check=True, capture_output=True)
+        folder = self.root / 'release-sets'
+        first = dict(json.loads((folder / 's1.json').read_bytes()), runtime='ToLua', host='A', activation='Immediate')
+        (folder / 's1.json').write_text(json.dumps(first))
+        options = dict(clients=['1.2.3'], groups=self.groups, key=key, key_id='qa', channel='internal',
+                       platform='demo', expires=int(time.time()) + 600, revoked=[], rollout=100, openssl=openssl)
+        publish_protected(self.root, 's1', self.origin, initialize=True, sequence=1, **options)
+        before = list(Handler.writes)
+        for change in [dict(host='B'), dict(runtime='None'), dict(activation='NextLaunch'),
+                       dict(runtime='', activation='', host='')]:
+            (folder / 's2.json').write_text(json.dumps(dict(first, version='s2', **change)))
+            with self.assertRaisesRegex(ValueError, 'contract'):
+                publish_protected(self.root, 's2', self.origin, sequence=2, **options)
+            self.assertEqual(before, Handler.writes)
+        (folder / 's2.json').write_text(json.dumps(dict(first, version='s2')))
+        publish_protected(self.root, 's2', self.origin, sequence=2, **options)
+
     def test_signed_pointer_order_idempotence_hold_and_rollback(self):
         openssl = shutil.which('openssl')
         self.assertIsNotNone(openssl, 'Install OpenSSL or add Git for Windows usr/bin to PATH')
