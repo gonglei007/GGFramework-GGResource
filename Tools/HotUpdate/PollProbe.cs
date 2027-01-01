@@ -5,6 +5,100 @@ using GGFramework.GGHotUpdate;
 
 internal static class PollProbe
 {
+    // Populate real catalogs outside the measured interval, then exercise the normal
+    // manager with three installed versions and a fresh process for each promotion.
+    internal static async Task Manager(string root, string phase, int repeats)
+    {
+        var policy = UnityEngine.JsonUtility.FromJson<ReleaseProtection>(File.ReadAllText(Path.Combine(root, "keys.json")));
+        var binding = new ResourcesOnly("matrix", ActivationMode.NextLaunch);
+        var groups = new[] { "table" };
+        var events = new List<ReleaseEvent>();
+        GGFramework.GGNetwork.Transport.RangeTransport.Source = root;
+        bool poll = phase == "benchmark-poll";
+        if (poll)
+        {
+            var store = new ReleaseSetStore(root, "1.2.3", groups);
+            using var lease = store.Acquire();
+            store.RequireBinding(binding);
+            var safety = new ReleaseSafety(root, policy, (_, _, _) => { }, binding);
+            ReleasePointer Seed(string name)
+            {
+                string proof = File.ReadAllText(Path.Combine(root, name + ".grant"));
+                var release = safety.Accept(proof, out _);
+                string manifest = File.ReadAllText(Path.Combine(root, name + ".txt"));
+                var files = ContentFile.Parse(manifest);
+                var pointer = new ReleasePointer { id = Guid.NewGuid().ToString("N") };
+                store.Begin(pointer);
+                string dir = Path.Combine(store.PathFor(pointer), "table");
+                Directory.CreateDirectory(dir);
+                foreach (var f in files)
+                {
+                    using var output = File.Create(Path.Combine(dir, f.path));
+                    output.SetLength(f.length);
+                }
+                store.Save(pointer, new ReleaseCatalog { proof = proof, release = release,
+                    contents = new[] { new Installation { files = files, manifest = manifest, version = name } } });
+                if (name != "v3")
+                {
+                    // Confirmed versions are not abandoned downloads. Retire v1 only via
+                    // normal pruning, not crash cleanup on the following cold start.
+                    store.MarkCommitted(new ReleaseSelection { active = pointer });
+                    safety.Begin(name);
+                    safety.Finish(name, true);
+                }
+                return pointer;
+            }
+            var selection = new ReleaseSelection { previous = Seed("v1"), active = Seed("v2"),
+                queued = Seed("v3"), queuedBy = RuntimeBinding.Launch };
+            store.Select(store.PrepareSelection(selection));
+            if (store.Mirror(selection) is Exception error) throw error;
+        }
+        using var manager = new HotUpdateManager<ReadinessProbe>(root, "1.2.3", groups,
+            (_, _) => Task.FromResult(new ReadinessProbe()), null, policy, events.Add, binding);
+        var watch = Stopwatch.StartNew();
+        string expected = phase == "benchmark-promote" ? "v3" : "v2";
+        if (!await manager.RestoreAsync() || manager.Active.Files.Version != expected)
+            throw new Exception("Unexpected active version at " + phase);
+        double restoreMs = watch.Elapsed.TotalMilliseconds;
+        var activation = events.Single(e => e.Stage == "activation-check");
+        manager.ConfirmHealthy();
+        if (!poll)
+        {
+            if (expected == "v3" && await manager.QueueRollbackAsync() != UpdateStatus.NextLaunch)
+                throw new Exception("Cannot queue rollback");
+            Console.WriteLine(JsonSerializer.Serialize(new { phase, expected, restoreMs,
+                activation.VerificationMilliseconds, activation.CommitMilliseconds, activation.HashedFiles }));
+            return;
+        }
+        var endpoint = new Uri("https://fixture.invalid/signed.json");
+        var times = new List<double>();
+        long hashed = 0, reused = 0, allocated = 0;
+        double firstMs = 0;
+        for (int i = 0; i <= repeats; ++i)
+        {
+            events.Clear();
+            long start = GC.GetTotalAllocatedBytes(true);
+            watch.Restart();
+            if (await manager.UpdateAsync(endpoint) != UpdateStatus.NextLaunch || manager.Active.Files.Version != "v2")
+                throw new Exception("Poll failed");
+            double elapsed = watch.Elapsed.TotalMilliseconds;
+            if (i == 0) firstMs = elapsed;
+            else { times.Add(elapsed); allocated += GC.GetTotalAllocatedBytes(true) - start; }
+            foreach (var stage in new[] { "queue-check", "rollback-check" })
+            {
+                var check = events.Single(e => e.Stage == stage);
+                if (check.HashedFiles + check.ReusedFiles != activation.HashedFiles)
+                    throw new Exception("Incomplete verification");
+                hashed += check.HashedFiles;
+                reused += check.ReusedFiles;
+            }
+        }
+        times.Sort();
+        Console.WriteLine(JsonSerializer.Serialize(new { phase, restoreMs, firstMs, repeats, hashed, reused,
+            allocatedPerPoll = allocated / repeats, p50Ms = times[(repeats-1)/2],
+            p95Ms = times[(int)Math.Ceiling(0.95 * repeats)-1] }));
+    }
+
     internal static void Run(ReleaseSetStore store, int count, long bytes, int repeats)
     {
         var pointer = new ReleasePointer { id = Guid.NewGuid().ToString("N") };

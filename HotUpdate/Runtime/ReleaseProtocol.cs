@@ -79,19 +79,26 @@ namespace GGFramework.GGHotUpdate
             (length < 0 || new FileInfo(file).Length == length) &&
             string.Equals(hash, Digest(file, hash.Length == 32), StringComparison.OrdinalIgnoreCase);
 
+        private static readonly char[] InvalidPathChars = "\\:#?%*\"<>|".ToCharArray();
+
         public static string SafePath(string path)
         {
-            if (string.IsNullOrWhiteSpace(path) || path.Any(char.IsControl) ||
-                path.IndexOfAny("\\:#?%*\"<>|".ToCharArray()) >= 0)
+            if (string.IsNullOrWhiteSpace(path) || path.IndexOfAny(InvalidPathChars) >= 0)
                 throw new InvalidDataException("Invalid release path: " + path);
-            foreach (string part in path.Split('/'))
-            {
-                if (part.Length == 0 || part.EndsWith(".", StringComparison.Ordinal) || part.Trim() != part ||
-                    System.Text.RegularExpressions.Regex.IsMatch(part, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)",
-                        System.Text.RegularExpressions.RegexOptions.IgnoreCase))
-                    throw new InvalidDataException("Invalid release segment: " + part);
-            }
+            foreach (char c in path)
+                if (char.IsControl(c)) throw new InvalidDataException("Invalid release path: " + path);
+            // Most manifests use flat names. Avoid a split array for every verification.
+            if (path.IndexOf('/') < 0) CheckSegment(path);
+            else foreach (string part in path.Split('/')) CheckSegment(part);
             return path;
+        }
+
+        private static void CheckSegment(string part)
+        {
+            if (part.Length == 0 || part.EndsWith(".", StringComparison.Ordinal) || part.Trim() != part ||
+                System.Text.RegularExpressions.Regex.IsMatch(part, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                throw new InvalidDataException("Invalid release segment: " + part);
         }
 
         // WJSanGuo2: /relative/path|md5[|length]. New publishers write SHA-256.

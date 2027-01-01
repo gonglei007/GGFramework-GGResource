@@ -65,6 +65,7 @@ namespace GGFramework.GGHotUpdate
     {
         public ReleaseSet release;
         [NonSerialized] internal long expiresUtc;
+        [NonSerialized] internal bool currentOffer;
         public Installation[] contents;
         public string proof;
     }
@@ -366,7 +367,7 @@ namespace GGFramework.GGHotUpdate
         internal sealed class PollCache
         {
             private readonly System.Diagnostics.Stopwatch age = System.Diagnostics.Stopwatch.StartNew();
-            internal string PointerId, Proof;
+            internal string PointerId, Proof, VerifiedManifestCatalog;
             internal int Hashed, Reused;
             internal bool Fresh => age.ElapsedMilliseconds < 30000;
             internal readonly Dictionary<string, (long modified, long created)> Stamps =
@@ -393,8 +394,9 @@ namespace GGFramework.GGHotUpdate
             using var sha = SHA256.Create();
             if (BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant() != pointer.digest)
                 throw new InvalidDataException("Damaged release catalog");
-            using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, true);
-            var data = ParseJson<ReleaseCatalog>(reader.ReadToEnd(), catalog);
+            // Catalogs are written as UTF-8. Accept a historical UTF-8 BOM as well.
+            int offset = bytes.Length >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf ? 3 : 0;
+            var data = ParseJson<ReleaseCatalog>(Encoding.UTF8.GetString(bytes, offset, bytes.Length - offset), catalog);
             if (data.release == null || !Accepts(data.release) || data.contents?.Length != data.release.groups.Length)
                 throw new InvalidDataException("Incompatible saved release");
             return data;
@@ -412,11 +414,12 @@ namespace GGFramework.GGHotUpdate
                 var installed = data.contents[i];
                 if (installed?.version != info.version || installed.files == null || installed.files.Length == 0)
                     throw new InvalidDataException("Mismatched group " + info.group);
+                string groupRoot = Path.Combine(dir, info.group);
                 foreach (var file in installed.files)
                 {
                     token.ThrowIfCancellationRequested();
                     // File.Exists hides access errors. Let temporary IO failures reach the recovery path.
-                    string path = Path.Combine(dir, info.group, ContentFile.SafePath(file?.path));
+                    string path = Path.Combine(groupRoot, ContentFile.SafePath(file?.path));
                     var entry = new FileInfo(path);
                     if (file.hash?.Length != 64 || entry.Length != file.length)
                         throw new InvalidDataException("Damaged group " + info.group);

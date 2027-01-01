@@ -55,6 +55,7 @@ namespace GGFramework.GGHotUpdate
         public long Sequence { get; internal set; }
         public string Role { get; internal set; }
         public long VerificationMilliseconds { get; internal set; }
+        public long CommitMilliseconds { get; internal set; }
         public int HashedFiles { get; internal set; }
         public int ReusedFiles { get; internal set; }
         public string Version { get; }
@@ -314,6 +315,20 @@ namespace GGFramework.GGHotUpdate
             };
         }
 
+        // Begin covers the factory (including irreversible loads). Once it returns,
+        // a kill during file IO is not evidence of a bad runtime. Re-arm the exact attempt
+        // before selection without another attempt, host callback or schema change.
+        internal Action PauseForVerification(string version)
+        {
+            if (state.pending != version) throw new InvalidOperationException("Missing startup attempt");
+            var attempt = state;
+            var idle = Copy();
+            ClearPending(idle);
+            Save(idle);
+            report("commit-verifying", version, null);
+            return () => Save(attempt);
+        }
+
         private static void ClearPending(Journal next)
         {
             next.pending = "";
@@ -420,17 +435,15 @@ namespace GGFramework.GGHotUpdate
                 next.fingerprint = fingerprint;
                 next.denied = next.denied.Concat(grant.revoked).Distinct().ToArray();
                 var added = grant.revoked.Except(state.denied).ToArray();
-                if (added.Length == 0) Save(next);
-                else
-                {
-                    withdrawal = next;
-                    EnsureDurable();
-                }
+                // The latest sequence and payload fingerprint are also a fence for forward
+                // promotion. Journal the intent even when the decision only stops a rollout.
+                withdrawal = next;
+                EnsureDurable();
                 foreach (var id in added) report("withdrawn", id, null);
             }
             stable = grant.stable;
             authorized = true;
-            eligible = grant.rollout == 100 || policy.bucket >= 0 && policy.bucket < grant.rollout;
+            eligible = Eligible(grant);
             return grant.release;
         }
 
@@ -453,6 +466,9 @@ namespace GGFramework.GGHotUpdate
             return grant.release;
         }
 
+        private bool Eligible(ReleaseGrant grant) =>
+            grant.rollout == 100 || policy.bucket >= 0 && policy.bucket < grant.rollout;
+
         // An older authenticated catalog is a valid offline rollback unless explicitly revoked.
         private static bool Matches(ReleaseGrant grant, ReleaseSet saved)
         {
@@ -460,14 +476,21 @@ namespace GGFramework.GGHotUpdate
             return JsonUtility.ToJson(selected) == JsonUtility.ToJson(saved);
         }
 
-        internal void VerifySaved(ReleaseCatalog catalog)
+        internal void VerifySaved(ReleaseCatalog catalog, bool manifestsVerified = false)
         {
             var grant = Verify(catalog.proof, out var fingerprint);
             if (grant.sequence > state.sequence || grant.sequence == state.sequence && fingerprint != state.fingerprint ||
                 !Matches(grant, catalog.release))
                 throw new InvalidDataException("Catalog does not match signed release");
             catalog.expiresUtc = grant.expiresUtc;
+            // Restore/rollback may use historical grants. A queued upgrade must prove it
+            // is the release (not the stable lane) of the last durable, eligible decision.
+            catalog.currentOffer = grant.sequence == state.sequence && fingerprint == state.fingerprint &&
+                grant.release.version == catalog.release.version && Eligible(grant);
             Check(catalog.release.version);
+            // The manager only reuses this comparison for byte-identical catalogs on a
+            // warm poll. Proof, grant, files and directory membership are checked every time.
+            if (manifestsVerified) return;
             for (int i = 0; i < catalog.contents.Length; ++i)
             {
                 var item = catalog.contents[i];

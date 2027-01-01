@@ -3,6 +3,11 @@
 using GGFramework.GGHotUpdate;
 
 string root = args[0], phase = args[1];
+if (phase.StartsWith("benchmark-"))
+{
+    await PollProbe.Manager(root, phase, int.Parse(args[2]));
+    return;
+}
 if (phase.StartsWith("manager-"))
 {
     if (phase.StartsWith("manager-readiness-"))

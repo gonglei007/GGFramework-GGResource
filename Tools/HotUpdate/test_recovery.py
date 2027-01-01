@@ -345,7 +345,106 @@ class ProcessRecoveryTests(unittest.TestCase):
         self.issue(grant["release"], 4)
         self.manager("next-conflict")
         self.assertEqual(before, selector.read_bytes())
-        self.manager("next-back")
+        # A durable newer fingerprint must prevent promotion even for a reused ID.
+        self.manager("next-original")
+        self.assertEqual(json.loads(before)["queued"], json.loads(selector.read_bytes())["queued"])
+
+    def decision_fixture(self, mode="NextLaunch", queue=True):
+        _, key = self.create_policy()
+        config = self.root / "keys.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_bytes()), requireRollback=True)))
+        (self.root / "mode").write_text(mode)
+        fields = {} if mode == "Immediate" else dict(runtime="None", host="matrix", activation=mode)
+
+        def send(n):
+            self.publish(key, "v" + str(n), n, **fields)
+            return self.payload()["release"]
+
+        first = send(1)
+        self.manager("readiness-install")
+        second = send(2)
+        if mode == "Immediate" or not queue:
+            return first, second
+        self.manager("readiness-stage")
+        self.manager("readiness-promote")
+        third = send(3)
+        self.manager("readiness-stage")
+        return first, second, third
+
+    def test_pause_and_replacement_survive_busy_prior_and_process_exit(self):
+        for mode in ("NextLaunch", "RestartRequired"):
+            for replace in (False, True):
+                for action in ("held-busy", "held-exit"):
+                    with self.subTest(mode=mode, replace=replace, action=action):
+                        self.setUp()
+                        _, active, queued = self.decision_fixture(mode)
+                        target = dict(queued, version="v4") if replace else queued
+                        self.issue(target, 4, active, rollout=100 if replace else 0)
+                        self.manager("readiness-" + action, 77 if action == "held-exit" else 0)
+                        journal = json.loads((self.root / "release-safety.json").read_bytes())
+                        self.assertEqual(journal["sequence"], 4)
+                        self.manager("readiness-held-offline")
+                        self.issue(queued, 5, active)
+                        self.manager("readiness-resume")
+
+    def test_pause_without_withdrawal_recovers_durable_intent_and_obeys_online_policy(self):
+        _, active, queued = self.decision_fixture()
+        self.issue(queued, 4, active, rollout=0)
+        self.manager("readiness-held-intent")
+        config = self.root / "keys.json"
+        policy = json.loads(config.read_bytes())
+        config.write_text(json.dumps(dict(policy, requireOnline=True)))
+        self.manager("readiness-require-online")
+        self.assertFalse((self.root / "release-safety.json.withdrawal").exists())
+        config.write_text(json.dumps(policy))
+        self.manager("readiness-held-offline")
+
+    def test_current_renewal_survives_busy_previous_grant_or_catalog(self):
+        for item in (".catalog", ".grant"):
+            self.setUp()
+            first, second = self.decision_fixture(queue=False)
+            self.manager("readiness-stage")
+            self.manager("readiness-promote")
+            state = json.loads((self.root / "release-selection.json").read_bytes())
+            (self.root / state["previous"]["id"] / ".grant").write_bytes(self.issue(first, 1))
+            active = self.root / state["active"]["id"] / ".grant"
+            with patch("time.time", return_value=time.time() - 7200):
+                active.write_bytes(self.issue(second, 2))
+            fresh = self.issue(second, 4, first)
+            self.manager("readiness-renew-" + item)
+            self.assertEqual(active.read_bytes(), fresh)
+            self.manager("readiness-offline-current")
+
+    def test_policy_changes_during_baseline_validation(self):
+        for mode in ("Immediate", "NextLaunch", "RestartRequired"):
+            self.setUp()
+            self.decision_fixture(mode, queue=False)
+            self.manager("readiness-policy")
+            if mode != "Immediate":
+                self.manager("readiness-stage")
+                self.manager("readiness-policy")
+                self.manager("readiness-promote")
+
+    def test_kills_during_commit_verification_do_not_charge_candidate(self):
+        self.decision_fixture("Immediate")
+        for _ in range(3):
+            self.manager("readiness-stop", 77)
+            journal = json.loads((self.root / "release-safety.json").read_bytes())
+            self.assertFalse(journal["pending"])
+            self.assertFalse(journal["failures"])
+            self.assertNotIn("v2", journal["denied"])
+        self.manager("readiness-retry")
+
+    def test_signed_manager_benchmark_covers_both_pointers_and_restart(self):
+        from measure_manager import measure
+        result = measure(self, 16, 2)
+        self.assertEqual(result["promote"]["expected"], "v3")
+        self.assertEqual(result["rollback"]["expected"], "v2")
+        self.assertEqual(result["poll"]["hashed"], 32)
+        self.assertEqual(result["poll"]["reused"], 64)
+        state = json.loads((self.root / "release-selection.json").read_bytes())
+        self.assertEqual({p.parent.name for p in self.root.glob("*/.gg-owned")},
+                         {state["active"]["id"], state["previous"]["id"]})
 
     def test_poll_budget(self):
         result = subprocess.check_output(["dotnet", self.exe, self.root, "measure", "1000", "128", "3"],

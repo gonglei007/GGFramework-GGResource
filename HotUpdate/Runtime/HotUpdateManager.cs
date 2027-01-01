@@ -403,7 +403,14 @@ namespace GGFramework.GGHotUpdate
                 {
                     var current = await InspectInstalled(selection.active, target, stable, token);
                     inspectingPrior = true;
-                    var prior = await InspectInstalled(selection.previous, target, stable, token);
+                    ReleaseCatalog prior = null;
+                    try { prior = await InspectInstalled(selection.previous, target, stable, token); }
+                    catch (Exception error) when (ReleaseSetStore.IsStorageError(error))
+                    {
+                        // A busy prior must block promotion, not a matching active renewal.
+                        token.ThrowIfCancellationRequested();
+                        DeferRollback(error);
+                    }
                     inspectingPrior = false;
                     var queued = HasQueuedRelease && Delayed ? await ReadQueue(token) : null;
                     if (queued != null)
@@ -411,11 +418,12 @@ namespace GGFramework.GGHotUpdate
                         CheckIdentity(queued.release, target);
                         CheckIdentity(queued.release, stable);
                     }
+                    await RefreshInstalled(selection.active, current, onlineTarget, stable, proof, token);
                     inspectingPrior = true;
                     await RefreshInstalled(selection.previous, prior, onlineTarget, stable, proof, token);
                     inspectingPrior = false;
-                    await RefreshInstalled(selection.active, current, onlineTarget, stable, proof, token);
-                    if (queued != null && queued.release.version != onlineTarget?.version) SupersedeQueue(token);
+                    if (rollbackDeferred != null) queuedReadDeferred = true;
+                    else if (queued != null && queued.release.version != onlineTarget?.version) SupersedeQueue(token);
                     else if (Active != null) inspectedQueue = queued;
                 }
                 catch (Exception error) when (ReleaseSetStore.IsStorageError(error) &&
@@ -435,12 +443,19 @@ namespace GGFramework.GGHotUpdate
                 {
                     if (!returning) await EnsureRollback(selection.active, onlineTarget?.version, token);
                     var next = await VerifyQueue(proof, token);
-                    if (Authorized(next.release))
+                    if (!returning && safety != null && !next.currentOffer)
+                    {
+                        // The selector can predate an accepted pause, replacement or renewal.
+                        // Keep the bytes for online reconciliation. Never enter the factory.
+                        queuedReadDeferred = true;
+                        Report("promotion-held", next.release.version, "decision-recheck");
+                    }
+                    else if (Authorized(next.release))
                     {
                         await Activate(queued, selection.active, Commit.Required, token, !returning);
                         return true;
                     }
-                    SupersedeQueue(token);
+                    else SupersedeQueue(token);
                 }
                 catch (RollbackUnavailableException error)
                 {
@@ -540,10 +555,13 @@ namespace GGFramework.GGHotUpdate
             if (IsMemoryOnly || Active == null || safety != null && !safety.Healthy(Active.Files.Version))
                 throw new InvalidOperationException("Confirm a durable baseline before staging another version");
             var data = await Task.Run(() => Verify(next, token), token);
+            bool forward = next.id != selection.previous?.id;
+            if (forward && safety != null && !data.currentOffer)
+                throw new InvalidDataException("Staging requires a current offer");
             if (!Authorized(data.release)) throw new InvalidDataException("Unexpected runtime or authorization");
             binding.Preflight(new ReleaseView(store.PathFor(next), data.release));
-            if (next.id != selection.previous?.id)
-                await EnsureRollback(selection.active, data.release.version, token, final: true);
+            if (forward) await EnsureRollback(selection.active, data.release.version, token, final: true);
+            if (!Authorized(data.release)) return UpdateStatus.Declined;
             CheckExpiry(data);
             SaveQueue(next, token);
             Report("queued", data.release.version, binding.Mode.ToString());
@@ -776,6 +794,7 @@ namespace GGFramework.GGHotUpdate
                             if (!Authorized(ready.release)) return UpdateStatus.Declined;
                             if (selection.queued.id != selection.previous?.id)
                                 await EnsureRollback(selection.active, release.version, token, poll: true);
+                            if (!Authorized(ready.release)) return UpdateStatus.Declined;
                             CheckExpiry(ready);
                             Report("queue-reused", release.version);
                             return binding.Mode == ActivationMode.NextLaunch ? UpdateStatus.NextLaunch : UpdateStatus.RestartRequired;
@@ -968,7 +987,7 @@ namespace GGFramework.GGHotUpdate
             if (safety != null)
             {
                 catalog.proof = renewal ?? SavedProof(pointer, catalog);
-                safety.VerifySaved(catalog);
+                safety.VerifySaved(catalog, poll != null && poll.VerifiedManifestCatalog == pointer.digest);
                 for (int i = 0; i < catalog.contents.Length; i++)
                 {
                     string dir = Path.Combine(store.PathFor(pointer), catalog.release.groups[i].group);
@@ -976,6 +995,7 @@ namespace GGFramework.GGHotUpdate
                     if (Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Count() != files.Length)
                         throw new InvalidDataException("Unlisted files in protected installation");
                 }
+                if (poll != null) poll.VerifiedManifestCatalog = pointer.digest;
             }
             else if (!string.IsNullOrEmpty(catalog.proof)) throw new InvalidDataException("Missing release protection");
             return catalog;
@@ -987,7 +1007,12 @@ namespace GGFramework.GGHotUpdate
             token.ThrowIfCancellationRequested();
             if (binding?.RequiresRestart == true)
                 throw new InvalidOperationException("Restart before preparing another release");
+            var verification = System.Diagnostics.Stopwatch.StartNew();
             var catalog = await Task.Run(() => Verify(next, token), token);
+            var initialMs = verification.ElapsedMilliseconds;
+            bool forward = guard && selection.queued?.id == next.id;
+            if (forward && safety != null && !catalog.currentOffer)
+                throw new InvalidDataException("Promotion requires a current offer");
             if (!Authorized(catalog.release)) throw new UnauthorizedAccessException("Untrusted saved group");
             var view = new ReleaseView(store.PathFor(next), catalog.release);
             binding?.Preflight(view);
@@ -1005,7 +1030,14 @@ namespace GGFramework.GGHotUpdate
                     pointers.queued = selection.queued;
                     pointers.queuedBy = selection.queuedBy;
                 }
-                await CommitAsync(candidate, pointers, commit, token, guard);
+                var resume = safety?.PauseForVerification(view.Version);
+                verification.Restart();
+                await CommitAsync(candidate, pointers, commit, token, guard, resume, forward);
+                Emit(new ReleaseEvent("activation-check", view.Version, null) {
+                    Role = forward ? "queued" : "selected", VerificationMilliseconds = initialMs,
+                    CommitMilliseconds = verification.ElapsedMilliseconds,
+                    HashedFiles = catalog.contents.Sum(item => item.files.Length)
+                });
             }
             catch (Exception error)
             {
@@ -1027,7 +1059,7 @@ namespace GGFramework.GGHotUpdate
         }
 
         private async Task CommitAsync(ActiveRelease<T> candidate, ReleaseSelection pointers,
-            Commit commit, CancellationToken token, bool guard = false)
+            Commit commit, CancellationToken token, bool guard = false, Action resume = null, bool forward = false)
         {
             var old = Active;
             token.ThrowIfCancellationRequested();
@@ -1047,9 +1079,14 @@ namespace GGFramework.GGHotUpdate
                     }
                 }
                 var verified = await Task.Run(() => Verify(pointers.active, token), token);
+                if (forward && safety != null && !verified.currentOffer)
+                    throw new InvalidDataException("Promotion decision changed");
+                var baseline = guard ? await EnsureRollback(pointers.previous, candidate.Files.Version, token, final: true) : null;
+                token.ThrowIfCancellationRequested();
+                resume?.Invoke();
+                // The last host decision follows every await and baseline Preflight.
                 if (!Authorized(verified.release)) throw new UnauthorizedAccessException("Release authorization revoked");
-                // No host progress/observer callbacks between the final checks and rename.
-                if (guard) await EnsureRollback(pointers.previous, candidate.Files.Version, token, final: true);
+                CheckWindow(baseline);
                 CheckExpiry(verified);
                 token.ThrowIfCancellationRequested();
                 if (temp != null)
