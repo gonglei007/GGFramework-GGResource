@@ -27,7 +27,7 @@ class ProcessRecoveryTests(unittest.TestCase):
             raise RuntimeError("Requires .NET SDK 8 or newer")
         runtime = REPO / "HotUpdate/Runtime"
         manifest = REPO / "GGResource/Packages/com.gonglei.ggframework.ggresource.versioning/Runtime"
-        for source in [HERE / "RecoveryProbe.cs", HERE / "CandidateProbe.cs",
+        for source in [HERE / "RecoveryProbe.cs", HERE / "CandidateProbe.cs", HERE / "ReadinessProbe.cs", HERE / "PollProbe.cs",
                        *runtime.glob("*.cs"), *manifest.glob("*.cs")]:
             shutil.copyfile(source, cls.build / source.name)
         (cls.build / "Recovery.csproj").write_text(f"""<Project Sdk="Microsoft.NET.Sdk">
@@ -346,6 +346,152 @@ class ProcessRecoveryTests(unittest.TestCase):
         self.manager("next-conflict")
         self.assertEqual(before, selector.read_bytes())
         self.manager("next-back")
+
+    def test_poll_budget(self):
+        result = subprocess.check_output(["dotnet", self.exe, self.root, "measure", "1000", "128", "3"],
+                                         timeout=120, text=True)
+        record = json.loads(result)
+        self.assertEqual(record["count"], 1000)
+        self.assertGreater(record["allocated"], 0)
+        print("POLL", result.strip())
+
+    def readiness(self, action, mode="NextLaunch", strict=True, queue=True):
+        _, key = self.create_policy()
+        policy = self.root / "keys.json"
+        options = dict(json.loads(policy.read_bytes()), requireRollback=strict)
+        if action == "window":
+            options["minimumRollbackSeconds"] = 600
+        policy.write_text(json.dumps(options))
+        (self.root / "mode").write_text(mode)
+        contract = {} if mode == "Immediate" else dict(runtime="None", host="matrix", activation=mode)
+
+        def push(n, ttl=3600):
+            self.publish(key, "v" + str(n), n, ttl=ttl, **contract)
+            return self.payload()["release"]
+
+        def run(name):
+            self.manager("readiness-" + name)
+
+        first = push(1, 120 if action == "window" else 3600)
+        run("install")
+        with patch("time.time", return_value=time.time() - 7200):
+            (self.root / "expired").write_bytes(self.issue(first, 1))
+        second = push(2)
+        if action.startswith(("fallback-", "previous-")):
+            run("stage")
+            run("promote")
+            third = push(3)
+            if queue:
+                run("stage")
+            if action.startswith("fallback-"):
+                state = json.loads((self.root / "release-selection.json").read_bytes())
+                path = self.root / state["active"]["id"] / "table/x"
+                if "missing" in action:
+                    path.unlink()
+                else:
+                    path.write_bytes(b"xx")
+            else:
+                self.issue(third, 4, first if action.endswith(".grant") else second)
+                if action.endswith(".grant"):
+                    state = json.loads((self.root / "release-selection.json").read_bytes())
+                    (self.root / state["previous"]["id"] / ".grant").write_bytes(self.issue(first, 1))
+                    self.issue(third, 4, first)
+        elif action.startswith("commit-") and mode != "Immediate":
+            run("stage")
+        run(action)
+
+    def test_ready_fallback_online_missing_nextlaunch(self):
+        self.readiness("fallback-online-missing", "NextLaunch", strict=False)
+
+    def test_ready_fallback_online_missing_restartrequired(self):
+        self.readiness("fallback-online-missing", "RestartRequired", strict=True)
+
+    def test_ready_fallback_online_corrupt_nextlaunch(self):
+        self.readiness("fallback-online-corrupt", "NextLaunch", strict=False)
+
+    def test_ready_fallback_online_corrupt_restartrequired(self):
+        self.readiness("fallback-online-corrupt", "RestartRequired", strict=True)
+
+    def test_ready_fallback_offline_missing_nextlaunch(self):
+        self.readiness("fallback-offline-missing", "NextLaunch", strict=False)
+
+    def test_ready_fallback_offline_missing_restartrequired(self):
+        self.readiness("fallback-offline-missing", "RestartRequired", strict=True)
+
+    def test_ready_fallback_offline_corrupt_nextlaunch(self):
+        self.readiness("fallback-offline-corrupt", "NextLaunch", strict=False)
+
+    def test_ready_fallback_offline_corrupt_restartrequired(self):
+        self.readiness("fallback-offline-corrupt", "RestartRequired", strict=True)
+
+    def test_ready_poll_baseline_busy_nextlaunch(self):
+        self.readiness("poll-busy", "NextLaunch")
+
+    def test_ready_poll_baseline_busy_restartrequired(self):
+        self.readiness("poll-busy", "RestartRequired")
+
+    def test_ready_poll_baseline_missing_nextlaunch(self):
+        self.readiness("poll-missing", "NextLaunch")
+
+    def test_ready_poll_baseline_missing_restartrequired(self):
+        self.readiness("poll-missing", "RestartRequired")
+
+    def test_ready_poll_baseline_corrupt_nextlaunch(self):
+        self.readiness("poll-corrupt", "NextLaunch")
+
+    def test_ready_poll_baseline_corrupt_restartrequired(self):
+        self.readiness("poll-corrupt", "RestartRequired")
+
+    def test_ready_poll_baseline_proof_nextlaunch(self):
+        self.readiness("poll-proof", "NextLaunch")
+
+    def test_ready_poll_baseline_proof_restartrequired(self):
+        self.readiness("poll-proof", "RestartRequired")
+
+    def test_ready_late_missing_immediate(self):
+        self.readiness("commit-missing", "Immediate")
+
+    def test_ready_late_missing_nextlaunch(self):
+        self.readiness("commit-missing", "NextLaunch")
+
+    def test_ready_late_corrupt_immediate(self):
+        self.readiness("commit-corrupt", "Immediate")
+
+    def test_ready_late_corrupt_nextlaunch(self):
+        self.readiness("commit-corrupt", "NextLaunch")
+
+    def test_ready_late_proof_immediate(self):
+        self.readiness("commit-proof", "Immediate")
+
+    def test_ready_late_proof_nextlaunch(self):
+        self.readiness("commit-proof", "NextLaunch")
+
+    def test_ready_history_busy_catalog_queue_true_strict_true(self):
+        self.readiness("previous-.catalog", queue=True, strict=True)
+
+    def test_ready_history_busy_catalog_queue_true_strict_false(self):
+        self.readiness("previous-.catalog", queue=True, strict=False)
+
+    def test_ready_history_busy_grant_queue_true_strict_true(self):
+        self.readiness("previous-.grant", queue=True, strict=True)
+
+    def test_ready_history_busy_grant_queue_true_strict_false(self):
+        self.readiness("previous-.grant", queue=True, strict=False)
+
+    def test_ready_history_busy_catalog_queue_false_strict_true(self):
+        self.readiness("previous-.catalog", queue=False, strict=True)
+
+    def test_ready_history_busy_catalog_queue_false_strict_false(self):
+        self.readiness("previous-.catalog", queue=False, strict=False)
+
+    def test_ready_history_busy_grant_queue_false_strict_true(self):
+        self.readiness("previous-.grant", queue=False, strict=True)
+
+    def test_ready_history_busy_grant_queue_false_strict_false(self):
+        self.readiness("previous-.grant", queue=False, strict=False)
+
+    def test_ready_minimum_window(self):
+        self.readiness("window", "Immediate")
 
     def payload(self):
         return json.loads(base64.b64decode(json.loads((self.root / "signed.json").read_bytes())["payload"]))

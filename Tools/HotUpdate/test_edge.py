@@ -30,9 +30,32 @@ class Edge(BaseHTTPRequestHandler):
         body = data[start:]
         if ranged and self.server.mode == 'bad-tail':
             body = b'!' + body[1:]
-        self.send_header('Content-Length', str(len(body)))
+        mode = self.server.mode
+        size = len(body)
+        if mode == 'encoded':
+            self.send_header('Content-Encoding', 'gzip')
+        if mode == 'range-200' and not ranged:
+            self.send_header('Content-Range', 'bytes 0-2/3')
+        if mode == 'ambiguous':
+            self.send_header('Transfer-Encoding', 'chunked')
+        if mode == 'duplicate':
+            self.send_header('Content-Length', str(size))
+        if ranged:
+            size += int(mode == 'long-range') - int(mode == 'short-range')
+        elif mode == 'long-full' and self.path == '/small' or mode == 'long-pointer' and self.path == '/protected.json':
+            size += 1
+        if mode != 'unframed':
+            self.send_header('Content-Length', '+42' if mode == 'malformed' else str(size))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            if mode == 'slow':
+                for byte in body:
+                    self.wfile.write(bytes([byte]))
+                    time.sleep(0.02)
+            else:
+                self.wfile.write(body)
+        except ConnectionError:
+            pass
 
 
 class DeepEdgeTests(unittest.TestCase):
@@ -107,3 +130,68 @@ class DeepEdgeTests(unittest.TestCase):
         self.server.mode = 'bad-tail'
         with self.assertRaisesRegex(ValueError, 'differs'):
             self.check()
+
+
+    def test_duplicate_length(self):
+        self.server.mode = 'duplicate'
+        with self.assertRaisesRegex(ValueError, 'Content-Length'):
+            self.check()
+
+    def test_bad_decimal(self):
+        self.server.mode = 'malformed'
+        with self.assertRaisesRegex(ValueError, 'Content-Length'):
+            self.check()
+
+    def test_unframed_compatible(self):
+        self.server.mode = 'unframed'
+        self.assertEqual(len(self.check()), 8)
+
+    def test_ambiguous_chunked(self):
+        self.server.mode = 'ambiguous'
+        with self.assertRaisesRegex(ValueError, 'Ambiguous'):
+            self.check()
+
+    def test_short_206_header(self):
+        self.server.mode = 'short-range'
+        with self.assertRaisesRegex(ValueError, 'Truncated'):
+            self.check()
+
+    def test_long_206_header(self):
+        self.server.mode = 'long-range'
+        with self.assertRaisesRegex(ValueError, 'too long'):
+            self.check()
+
+    def test_long_200_header(self):
+        self.server.mode = 'long-full'
+        with self.assertRaisesRegex(ValueError, 'too long'):
+            self.check()
+
+    def test_truncated_pointer(self):
+        self.server.mode = 'long-pointer'
+        with self.assertRaisesRegex(ValueError, 'Truncated'):
+            self.check()
+
+    def test_content_encoding_rejected(self):
+        self.server.mode = 'encoded'
+        with self.assertRaisesRegex(ValueError, 'encoding'):
+            self.check()
+
+    def test_unexpected_content_range_200(self):
+        self.server.mode = 'range-200'
+        with self.assertRaisesRegex(ValueError, 'Content-Range'):
+            self.check()
+
+    def test_deadline_includes_slow_stream(self):
+        self.server.mode = 'slow'
+        with self.assertRaises(TimeoutError):
+            verify(self.url, self.digest, deadline=time.monotonic() + 0.12)
+
+    def test_deadline_across_endpoints(self):
+        from check_edge import EdgeGate
+        from unittest.mock import patch
+        gate = EdgeGate([self.url, self.url], False, False, 4)
+        with patch("check_edge.time.monotonic", side_effect=[1, 1, 2, 2, 4, 6, 6]), \
+                patch("check_edge.verify", return_value=dict(sequence=2)):
+            with self.assertRaises(TimeoutError):
+                gate.run("post", self.digest)
+        self.assertEqual([x["result"] for x in gate.record["probes"]], ["passed", "failed"])

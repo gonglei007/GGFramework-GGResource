@@ -230,7 +230,8 @@ def verified_prior(raw, options, previous_public_key):
 
 def publish_protected(root, version, origin, *, clients, groups, initialize=False,
                       recover_sha256=None, previous_public_key=None, stable_version=None,
-                      min_validity_seconds=300, edge_urls=(), require_range=False, deep_edge=False, **options):
+                      min_validity_seconds=300, edge_urls=(), require_range=False, deep_edge=False,
+                      edge_timeout=300, edge_report=None, **options):
     if not clients or not groups:
         raise ValueError("Protected publication requires target clients and exact groups")
     objects, selected = plan(root, "release-sets", version)
@@ -258,12 +259,21 @@ def publish_protected(root, version, origin, *, clients, groups, initialize=Fals
             objects[name] = item
     if min_validity_seconds < 1:
         raise ValueError("Expected a positive minimum validity")
+    from check_edge import EdgeGate, remaining
+    if edge_report and not edge_urls:
+        raise ValueError("--edge-report requires --edge-url")
+    if edge_urls and origin is None:
+        raise ValueError("Edge checks require a publication origin")
+    gate = EdgeGate(edge_urls, require_range, deep_edge, edge_timeout, edge_report)
     if deep_edge and not edge_urls:
         raise ValueError("--deep-edge requires --edge-url")
     if require_range and not edge_urls:
         raise ValueError("Specify --edge-url with --require-range")
 
     def check_time():
+        # Recheck between the two conditional writes as well as inside HTTP reads.
+        if gate.deadline is not None:
+            remaining(gate.deadline)
         if options["expires"] - time.time() < min_validity_seconds:
             raise ValueError("Insufficient grant lifetime remaining")
 
@@ -289,12 +299,11 @@ def publish_protected(root, version, origin, *, clients, groups, initialize=Fals
         # Keep legacy pointers separate. Both endpoints live beside the same relative group URLs.
         upload_plan(objects, selected, "release-sets/protected.json", origin,
                     dict(options, contract=runtime_contract(release)),
-                    initialize, recover_sha256, previous_public_key, issue, check_time)
+                    initialize, recover_sha256, previous_public_key, issue, check_time,
+                    gate.preflight if edge_urls else None)
         signed = signed_path.read_bytes()
         if edge_urls:
-            from check_edge import verify
-            for url in edge_urls:
-                verify(url, hashlib.sha256(signed).hexdigest(), require_range=require_range, deep=deep_edge)
+            gate.run("post", hashlib.sha256(signed).hexdigest())
         check_time()
         return signed
 
@@ -345,7 +354,7 @@ def condition(status, tag):
 
 
 def upload_plan(objects, selected, current, origin, protection=None, initialize=False,
-                recover_sha256=None, previous_public_key=None, issue=None, check_time=None):
+                recover_sha256=None, previous_public_key=None, issue=None, check_time=None, preflight=None):
     status, tag, previous = origin.request("GET", current)
     switch = condition(status, tag)
     if protection is not None:
@@ -394,6 +403,8 @@ def upload_plan(objects, selected, current, origin, protection=None, initialize=
     if protection is not None:
         path, sha = issue()
         ensure_object(selected, path, sha)
+        if preflight:
+            preflight(path, sha)
     else:
         path, sha = objects[selected]
     # CAS the signed checkpoint before advancing the public pointer. A stopped
@@ -422,6 +433,8 @@ if __name__ == "__main__":
     parser.add_argument("--edge-url", action="append", default=[])
     parser.add_argument("--require-range", action="store_true")
     parser.add_argument("--deep-edge", action="store_true")
+    parser.add_argument("--edge-timeout", type=float)
+    parser.add_argument("--edge-report", type=Path)
     parser.add_argument("--openssl", default="openssl")
     for field in ("key-id", "channel", "platform"):
         parser.add_argument("--" + field)
@@ -430,6 +443,8 @@ if __name__ == "__main__":
     for field in ("client", "require-group", "revoke"):
         parser.add_argument("--" + field, action="append", default=[])
     args = parser.parse_args()
+    if (args.edge_timeout is not None or args.edge_report) and not args.edge_url:
+        parser.error("Specify --edge-url to configure edge checks")
     if (args.edge_url or args.deep_edge or args.require_range) and not args.apply:
         parser.error("Edge verification requires --apply")
     protected = [args.sign_key, args.key_id, args.channel, args.platform, args.sequence, args.expires, args.rollout]
@@ -440,6 +455,7 @@ if __name__ == "__main__":
             Origin(args.origin, os.getenv("GG_RELEASE_TOKEN")) if args.apply else None,
             clients=args.client, groups=args.require_group, initialize=args.initialize,
             stable_version=args.stable_version, edge_urls=args.edge_url, require_range=args.require_range, deep_edge=args.deep_edge,
+            edge_timeout=300 if args.edge_timeout is None else args.edge_timeout, edge_report=args.edge_report,
             min_validity_seconds=300 if args.min_validity_seconds is None else args.min_validity_seconds,
             recover_sha256=args.recover_sha256, previous_public_key=args.previous_public_key, key=args.sign_key, key_id=args.key_id,
             channel=args.channel, platform=args.platform, sequence=args.sequence, expires=args.expires,

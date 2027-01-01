@@ -64,6 +64,7 @@ namespace GGFramework.GGHotUpdate
     internal sealed class ReleaseCatalog
     {
         public ReleaseSet release;
+        [NonSerialized] internal long expiresUtc;
         public Installation[] contents;
         public string proof;
     }
@@ -291,7 +292,11 @@ namespace GGFramework.GGHotUpdate
 
         private static T ReadJson<T>(string file) where T : class
         {
-            string json = File.ReadAllText(file);
+            return ParseJson<T>(File.ReadAllText(file), file);
+        }
+
+        private static T ParseJson<T>(string json, string file) where T : class
+        {
             try { return JsonUtility.FromJson<T>(json) ?? throw new InvalidDataException("Empty " + file); }
             catch (ArgumentException e) { throw new InvalidDataException("Invalid JSON in " + file, e); }
         }
@@ -361,14 +366,17 @@ namespace GGFramework.GGHotUpdate
         internal sealed class PollCache
         {
             private readonly System.Diagnostics.Stopwatch age = System.Diagnostics.Stopwatch.StartNew();
+            internal string PointerId, Proof;
+            internal int Hashed, Reused;
             internal bool Fresh => age.ElapsedMilliseconds < 30000;
             internal readonly Dictionary<string, (long modified, long created)> Stamps =
                 new Dictionary<string, (long, long)>();
         }
 
-        internal ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token, PollCache poll = null)
+        internal ReleaseCatalog Verify(ReleasePointer pointer, CancellationToken token, PollCache poll = null,
+            ReleaseCatalog inspected = null)
         {
-            try { return VerifyFiles(pointer, token, poll); }
+            try { return VerifyFiles(pointer, token, poll, inspected); }
             catch (Exception e) when (e is FileNotFoundException || e is DirectoryNotFoundException)
             {
                 throw new InvalidDataException("Missing release content", e);
@@ -380,18 +388,24 @@ namespace GGFramework.GGHotUpdate
         internal ReleaseCatalog ReadCatalog(ReleasePointer pointer)
         {
             string catalog = Path.Combine(PathFor(pointer), ".catalog");
-            if (ContentFile.Digest(catalog) != pointer.digest)
+            // Hash and parse the same snapshot; keep the on-disk digest format.
+            var bytes = File.ReadAllBytes(catalog);
+            using var sha = SHA256.Create();
+            if (BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant() != pointer.digest)
                 throw new InvalidDataException("Damaged release catalog");
-            var data = ReadJson<ReleaseCatalog>(catalog);
+            using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, true);
+            var data = ParseJson<ReleaseCatalog>(reader.ReadToEnd(), catalog);
             if (data.release == null || !Accepts(data.release) || data.contents?.Length != data.release.groups.Length)
                 throw new InvalidDataException("Incompatible saved release");
             return data;
         }
 
-        private ReleaseCatalog VerifyFiles(ReleasePointer pointer, CancellationToken token, PollCache poll)
+        private ReleaseCatalog VerifyFiles(ReleasePointer pointer, CancellationToken token,
+            PollCache poll, ReleaseCatalog inspected)
         {
             string dir = PathFor(pointer);
-            var data = ReadCatalog(pointer);
+            var data = inspected ?? ReadCatalog(pointer);
+            if (poll != null) poll.Hashed = poll.Reused = 0;
             for (int i = 0; i < data.contents.Length; i++)
             {
                 var info = data.release.groups[i];
@@ -406,17 +420,17 @@ namespace GGFramework.GGHotUpdate
                     var entry = new FileInfo(path);
                     if (file.hash?.Length != 64 || entry.Length != file.length)
                         throw new InvalidDataException("Damaged group " + info.group);
-                    var stamp = (entry.LastWriteTimeUtc.Ticks, entry.CreationTimeUtc.Ticks);
+                    var stamp = poll == null ? default : (entry.LastWriteTimeUtc.Ticks, entry.CreationTimeUtc.Ticks);
                     if (poll != null && poll.Stamps.TryGetValue(path, out var prior) && prior.Equals(stamp))
                     {
                         // Metadata alone cannot tell whether another writer has locked the file.
                         using var readable = File.OpenRead(path);
-                        if (readable.Length == file.length) continue;
+                        if (readable.Length == file.length) { poll.Reused++; continue; }
                         throw new InvalidDataException("Changed size in " + info.group);
                     }
                     if (!string.Equals(file.hash, ContentFile.Digest(path, false, token), StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException("Damaged group " + info.group);
-                    if (poll != null) poll.Stamps[path] = stamp;
+                    if (poll != null) { poll.Stamps[path] = stamp; poll.Hashed++; }
                 }
             }
             return data;

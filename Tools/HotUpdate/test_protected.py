@@ -216,6 +216,99 @@ class ProtectedTests(unittest.TestCase):
         self.assertEqual(grant["stable"]["version"], "stable")
         self.assertEqual(grant["rollout"], 0)
 
+
+    def edge_send(self, **changes):
+        key = self.root.parent / "key.pem"
+        openssl = shutil.which("openssl")
+        if not key.exists():
+            subprocess.run([openssl, "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
+        if not hasattr(self, 'expiry'):
+            self.expiry = int(time.time()) + 3600
+        self.report = self.root.parent / "edge.json"
+        options = dict(clients=["1.2.3"], groups=self.groups, key=key, key_id="qa", channel="internal",
+                       platform="demo", sequence=1, expires=self.expiry, edge_urls=[self.url], edge_report=self.report,
+                       revoked=[], rollout=100, openssl=openssl, initialize=True)
+        return publish_protected(self.root, "s1", self.origin, **{**options, **changes})
+
+    def test_preflight_failure_does_not_advance_history(self):
+        with self.assertRaisesRegex(ValueError, 'not supported'):
+            self.edge_send(require_range=True)
+        self.assertNotIn(self.pointer, Handler.files)
+        self.assertNotIn('/content/release-sets/.history/latest.json', Handler.files)
+        record = json.loads(self.report.read_bytes())
+        self.assertEqual((record['phase'], record['result']), ('pre', 'failed'))
+        self.assertEqual(record['probes'][0]['kind'], 'canary')
+        signed = self.edge_send()
+        self.assertEqual(Handler.files[self.pointer], signed)
+
+    def test_failure_on_second_edge_preserves_publication(self):
+        signed = self.edge_send()
+        head = '/content/release-sets/.history/latest.json'
+        with self.assertRaisesRegex(ValueError, '404'):
+            self.edge_send(sequence=2, initialize=False, edge_urls=[self.url, self.url.replace('/content/', '/missing/')])
+        self.assertEqual((Handler.files[self.pointer], Handler.files[head]), (signed, signed))
+        record = json.loads(self.report.read_bytes())
+        self.assertEqual(record["probes"][-1]["endpoint"], 1)
+        self.assertNotIn(self.url, self.report.read_text())
+
+    def test_stale_post_probe_can_retry(self):
+        from unittest.mock import patch
+        with patch("check_edge.verify", side_effect=ValueError("stale")):
+            with self.assertRaisesRegex(ValueError, 'stale'):
+                self.edge_send()
+        record = json.loads(self.report.read_bytes())
+        self.assertEqual((record['phase'], record['result']), ('post', 'failed'))
+        signed = Handler.files[self.pointer]
+        writes = len(Handler.writes)
+        self.assertEqual(self.edge_send(initialize=False), signed)
+        self.assertEqual(len(Handler.writes), writes)
+
+    def test_report_two_phases_both_lanes(self):
+        self.make_stable()
+        signed = self.edge_send(stable_version="stable", rollout=10, deep_edge=True)
+        record = json.loads(self.report.read_bytes())
+        self.assertEqual(record['expectedSha256'], hashlib.sha256(signed).hexdigest())
+        self.assertEqual([x['phase'] for x in record['probes']], ['pre', 'post'])
+        for probe in record['probes']:
+            self.assertEqual({x['lane'] for x in probe['checks']}, {'stable', 'release'})
+            self.assertEqual(probe['sequence'], 1)
+
+    def test_edge_options_validate_before_upload(self):
+        for changes in (dict(edge_timeout=0), dict(edge_timeout=float('nan')), dict(edge_timeout=-3),
+                        dict(edge_timeout=float('inf')), dict(edge_urls=[])):
+            with self.assertRaises(ValueError):
+                self.edge_send(**changes)
+        self.assertFalse(Handler.writes)
+
+    def test_deadline_before_cas(self):
+        from unittest.mock import patch
+        from check_edge import EdgeGate
+        original = EdgeGate.preflight
+
+        def delayed(gate, path, digest):
+            original(gate, path, digest)
+            gate.deadline = time.monotonic() - 1
+
+        with patch.object(EdgeGate, "preflight", delayed), self.assertRaises(TimeoutError):
+            self.edge_send()
+        self.assertNotIn(self.pointer, Handler.files)
+        self.assertNotIn('/content/release-sets/.history/latest.json', Handler.files)
+
+    def test_expiration_in_preflight(self):
+        from unittest.mock import patch
+        import check_edge
+        original = check_edge.verify_content
+        with patch("time.time", return_value=time.time()) as clock:
+            def delay(*args):
+                result = original(*args)
+                clock.return_value += 3550
+                return result
+            with patch("check_edge.verify_content", side_effect=delay):
+                with self.assertRaisesRegex(ValueError, 'lifetime'):
+                    self.edge_send()
+        self.assertNotIn(self.pointer, Handler.files)
+        self.assertNotIn('/content/release-sets/.history/latest.json', Handler.files)
+
     def test_history_cas_recovery_and_trust(self):
         openssl = shutil.which("openssl")
         key = self.root.parent / "one.pem"

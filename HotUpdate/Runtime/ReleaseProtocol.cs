@@ -58,13 +58,19 @@ namespace GGFramework.GGHotUpdate
         {
             using HashAlgorithm algorithm = legacy ? (HashAlgorithm)MD5.Create() : SHA256.Create();
             using var stream = File.OpenRead(file);
-            var block = new byte[65536];
-            int read;
-            while ((read = stream.Read(block, 0, block.Length)) > 0)
+            // One short-lived buffer per worker, not one 64 KiB allocation per asset.
+            var pool = System.Buffers.ArrayPool<byte>.Shared;
+            var block = pool.Rent(65536);
+            try
             {
-                token.ThrowIfCancellationRequested();
-                algorithm.TransformBlock(block, 0, read, null, 0);
+                int read;
+                while ((read = stream.Read(block, 0, 65536)) > 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                    algorithm.TransformBlock(block, 0, read, null, 0);
+                }
             }
+            finally { pool.Return(block); }
             algorithm.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
             return BitConverter.ToString(algorithm.Hash).Replace("-", "").ToLowerInvariant();
         }

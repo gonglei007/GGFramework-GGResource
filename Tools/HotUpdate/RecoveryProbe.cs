@@ -5,11 +5,19 @@ using GGFramework.GGHotUpdate;
 string root = args[0], phase = args[1];
 if (phase.StartsWith("manager-"))
 {
-    await CandidateProbe.Run(root, phase);
+    if (phase.StartsWith("manager-readiness-"))
+        await ReadinessProbe.Run(root, phase.Substring("manager-readiness-".Length));
+    else
+        await CandidateProbe.Run(root, phase);
     return;
 }
 var store = new ReleaseSetStore(root, "1.2.3", new[] { "table" });
 using var lease = store.Acquire();
+if (phase == "measure")
+{
+    PollProbe.Run(store, int.Parse(args[2]), long.Parse(args[3]), int.Parse(args[4]));
+    return;
+}
 
 if (phase.StartsWith("protected-"))
 {

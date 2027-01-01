@@ -26,6 +26,8 @@ namespace GGFramework.GGHotUpdate
         public bool requireOnline;
         // Require a confirmed, restorable local version before replacing an existing selection.
         public bool requireRollback;
+        // Zero uses the default (60 seconds for strict mode, otherwise expiry only).
+        public int minimumRollbackSeconds;
     }
 
     [Serializable]
@@ -49,6 +51,12 @@ namespace GGFramework.GGHotUpdate
     public sealed class ReleaseEvent
     {
         public string Stage { get; }
+        public string OperationId { get; internal set; }
+        public long Sequence { get; internal set; }
+        public string Role { get; internal set; }
+        public long VerificationMilliseconds { get; internal set; }
+        public int HashedFiles { get; internal set; }
+        public int ReusedFiles { get; internal set; }
         public string Version { get; }
         public string Reason { get; }
         public long PayloadBytes { get; }
@@ -127,7 +135,7 @@ namespace GGFramework.GGHotUpdate
             ReleaseSet.Identifier(policy.channel);
             ReleaseSet.Identifier(policy.platform);
             if (policy.failureLimit < 1 || policy.bucket < -1 || policy.bucket >= 100 ||
-                policy.minimumSequence < 0 || policy.keys == null || policy.keys.Length == 0 ||
+                policy.minimumRollbackSeconds < 0 || policy.minimumSequence < 0 || policy.keys == null || policy.keys.Length == 0 ||
                 policy.keys.Any(k => k == null || string.IsNullOrWhiteSpace(k.id)) ||
                 policy.keys.Select(k => k.id).Distinct().Count() != policy.keys.Length)
                 throw new ArgumentException("Invalid release protection settings");
@@ -248,6 +256,9 @@ namespace GGFramework.GGHotUpdate
         }
 
         internal bool RequireRollback => policy.requireRollback;
+        internal long Sequence => state?.sequence ?? 0;
+        internal int RollbackWindow => policy.minimumRollbackSeconds > 0 ? policy.minimumRollbackSeconds :
+            RequireRollback ? 60 : 0;
         internal bool NeedsOnline => policy.requireOnline && !authorized;
         private bool authorized;
 
@@ -455,6 +466,7 @@ namespace GGFramework.GGHotUpdate
             if (grant.sequence > state.sequence || grant.sequence == state.sequence && fingerprint != state.fingerprint ||
                 !Matches(grant, catalog.release))
                 throw new InvalidDataException("Catalog does not match signed release");
+            catalog.expiresUtc = grant.expiresUtc;
             Check(catalog.release.version);
             for (int i = 0; i < catalog.contents.Length; ++i)
             {

@@ -73,6 +73,12 @@ jobs:
         run: |
           $reportRoot=Join-Path $env:RUNNER_TEMP "ggframework-$env:GITHUB_RUN_ID"
           & './.ci-tools/tools/ci/Invoke-UnityRegression.ps1' -RepositoryRoot $env:GITHUB_WORKSPACE -OutputRoot $reportRoot
+      - name: Summarize failing NUnit cases
+        if: failure()
+        continue-on-error: true
+        run: |
+          $pythonExe = if ($env:GGFRAMEWORK_PYTHON) { $env:GGFRAMEWORK_PYTHON } else { 'python' }
+          & $pythonExe -B Tools/HotUpdate/nunit_summary.py (Join-Path $env:RUNNER_TEMP "ggframework-$env:GITHUB_RUN_ID")
       - name: Publish sanitized evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
