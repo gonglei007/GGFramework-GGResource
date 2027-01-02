@@ -332,7 +332,7 @@ if (result.Status == UpdateStatus.Installed || result.Status == UpdateStatus.Cur
 
 `ValidateTables` 和 `LoadTables` 是项目提供的函数。验证阶段只读暂存目录，失败时抛出异常。安装后从 `result.Directory` 读文件，重启时从 `ReadActive()?.DirectoryPath` 下的 `content/` 读。旧的业务目录和旧版号文件不会被覆盖。可将只读、可信的旧目录传给 `SeedDirectory`，首次安装按实际内容复用。目录由宿主管理，当前版和上一版之外的历史目录应等所有读取者释放后再按项目策略回收。
 
-### WJSanGuo2 兼容
+### 旧版热更新协议兼容
 
 - 静态入口发 GET。传入第五个参数 `HotfixQuery` 时对指定的 GetHotfixInfo 路由发 JSON POST，字段为 `deviceId/channel/version/platform/group/clientLang/branch`。版本和组必须与客户端实例匹配。项目专属签名、路由封装和设备信息来源仍由接入方提供。
 - 识别 `code=200`、`data.plistName`、`enableClientVersions`、`version`、`dataUrlList`、`tablesMD5`，三段版本逐段匹配通配符。按顺序尝试镜像。客户端支持 HTTPS 和回环 HTTP，旧 HTTP 源站需要在接入层升级。默认使用 SHA-256，旧版 `/路径|MD5[|长度]` 需显式打开 `AllowLegacyMd5`，只用于可信的历史内容迁移。旧表组在首次多文件安装时可尝试 `achieve.zip`，解压或校验失败逐文件补齐。缺少清单摘要的旧格式不能验证发布者，Lua 内容应使用可信入口及独立校验策略。

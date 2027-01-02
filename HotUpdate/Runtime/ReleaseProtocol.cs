@@ -101,7 +101,7 @@ namespace GGFramework.GGHotUpdate
                 throw new InvalidDataException("Invalid release segment: " + part);
         }
 
-        // WJSanGuo2: /relative/path|md5[|length]. New publishers write SHA-256.
+        // Legacy manifest: /relative/path|md5[|length]. New publishers write SHA-256.
         public static ContentFile[] Parse(string text, bool allowLegacy = false)
         {
             var entries = new Dictionary<string, ContentFile>(StringComparer.OrdinalIgnoreCase);
