@@ -480,12 +480,17 @@ class ProcessRecoveryTests(unittest.TestCase):
                 self.assertIn("v1" if action == "bad-first" else "v2", state["denied"])
                 self.manager("readiness-rescue-required" if action in ("bad-missing", "bad-first") else "readiness-inspect")
 
-    def test_business_failure_replays_locked_primary_on_restart(self):
+    def test_business_failure_replays_intent_after_primary_write_failure(self):
         self.decision_fixture("NextLaunch", queue=False)
         self.manager("readiness-stage")
-        self.manager("readiness-bad-locked")
+        self.manager("readiness-bad-unwritable")
+        journal = self.root / "release-safety.json"
+        intent = self.root / "release-safety.json.withdrawal"
+        self.assertNotIn("v2", json.loads(journal.read_bytes())["denied"])
+        self.assertIn("v2", json.loads(intent.read_bytes())["denied"])
         self.manager("readiness-inspect")
-        self.assertIn("v2", json.loads((self.root / "release-safety.json").read_bytes())["denied"])
+        self.assertFalse(intent.exists())
+        self.assertIn("v2", json.loads(journal.read_bytes())["denied"])
 
     def test_targeted_rollback_retries_in_all_modes(self):
         for mode in ("Immediate", "NextLaunch", "RestartRequired"):

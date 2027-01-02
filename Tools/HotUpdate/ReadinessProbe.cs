@@ -163,13 +163,24 @@ internal sealed class ReadinessProbe : IDisposable
             Expect(await manager.ReportUnhealthyAndRollbackAsync(Guid.NewGuid().ToString("N"), "stale") ==
                 UpdateStatus.Declined && manager.Active != null);
             if (phase == "bad-missing") File.Delete(PathOf(Read().previous, "table/x"));
-            if (phase == "bad-locked")
+            if (phase == "bad-unwritable")
             {
+                // POSIX can rename over an exclusively opened file. Block replacement
+                // on every platform, leaving the sibling intent path writable.
                 var journal = Path.Combine(root, "release-safety.json");
-                using var locked = new FileStream(journal, FileMode.Open, FileAccess.Read, FileShare.None);
-                try { await manager.ReportUnhealthyAndRollbackAsync(id, "first-screen"); }
-                catch (IOException) { }
-                Expect(manager.Active == null && File.Exists(journal + ".withdrawal"));
+                File.Move(journal, journal + ".saved");
+                Directory.CreateDirectory(journal);
+                try
+                {
+                    await manager.ReportUnhealthyAndRollbackAsync(id, "first-screen");
+                    throw new Exception("Expected primary denial write failure");
+                }
+                catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+                {
+                    Expect(manager.Active == null && manager.PersistenceError != null &&
+                        File.Exists(journal + ".withdrawal"));
+                }
+                finally { Directory.Delete(journal); File.Move(journal + ".saved", journal); }
                 return;
             }
             var expected = phase is "bad-missing" or "bad-first" ?
