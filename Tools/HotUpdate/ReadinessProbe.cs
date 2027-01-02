@@ -7,6 +7,14 @@ internal sealed class ReadinessProbe : IDisposable
 {
     public void Dispose() { }
 
+    private sealed class PolicyBinding : RuntimeBinding
+    {
+        private readonly Action<ReleaseView> inspect;
+        internal PolicyBinding(string mode, Action<ReleaseView> inspect)
+            : base("None", "matrix", Enum.Parse<ActivationMode>(mode)) => this.inspect = inspect;
+        public override void Preflight(ReleaseView files) => inspect(files);
+    }
+
     public static async Task Run(string root, string phase)
     {
         RangeTransport.Source = root;
@@ -16,12 +24,22 @@ internal sealed class ReadinessProbe : IDisposable
         ReleaseSelection Read() => JsonUtility.FromJson<ReleaseSelection>(File.ReadAllText(selector));
         string PathOf(ReleasePointer p, string name) => Path.Combine(root, p.id, name);
         var mode = File.ReadAllText(Path.Combine(root, "mode"));
-        var binding = mode == "Immediate" ? null : new ResourcesOnly("matrix", Enum.Parse<ActivationMode>(mode));
+        bool revoked = false, inspectBaseline = false;
+        RuntimeBinding binding = mode == "Immediate" ? null : new PolicyBinding(mode, view =>
+        {
+            if (view.Version == "v2") inspectBaseline = true;
+            if (view.Version == "v1" && inspectBaseline && phase.StartsWith("loss-") && !phase.Contains("-poll-")) revoked = true;
+        });
         var events = new List<ReleaseEvent>();
         var opened = new List<string>();
         bool finalCheck = false, allow = true, candidateSeen = false;
         bool Authorize(ReleaseInfo info)
         {
+            if (phase.StartsWith("loss-"))
+            {
+                if (mode == "Immediate" && finalCheck && info.version == "v2") revoked = true;
+                return !revoked || phase.EndsWith("old") && info.version == "v2";
+            }
             if (phase != "policy" && phase != "stop") return true;
             if (info.version == "v2") candidateSeen = true;
             if (info.version == "v1" && (finalCheck || mode != "Immediate" && candidateSeen))
@@ -34,6 +52,8 @@ internal sealed class ReadinessProbe : IDisposable
         void Observe(ReleaseEvent e)
         {
             events.Add(e);
+            if (phase == "kill-" + e.Stage || phase == "bad-interrupted" && e.Stage == "startup-rejected") Environment.Exit(77);
+            if (phase == "loss-poll-old" && e.Stage == "rollback-check") revoked = true;
             if (e.Stage == "commit-verifying" && e.Version == "v2") finalCheck = true;
             if (phase == "held-exit" && e.Stage == "renewed" && e.Version == "v2") Environment.Exit(77);
         }
@@ -62,6 +82,131 @@ internal sealed class ReadinessProbe : IDisposable
                 string.Join(",", events.Select(e => e.Stage + "/" + e.Version + "/" + e.Reason)));
         }
 
+        if (phase == "maintenance-exit" || phase == "abandon")
+        {
+            Expect(await manager.RestoreAsync() && Version() == "v1");
+            try { await manager.CleanRetiredAsync(); throw new Exception("Pruned during startup"); }
+            catch (InvalidOperationException) { }
+            if (phase == "abandon")
+            {
+                manager.AbandonStartup();
+                Expect(events.Single(e => e.Stage == "abandoned").StartupAttemptId == manager.Active.StartupAttemptId);
+                return;
+            }
+            string id = Guid.NewGuid().ToString("N");
+            string dir = Path.Combine(root, id);
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, ".gg-owned"), id);
+            for (int i = 0; i < 256; ++i) File.WriteAllText(Path.Combine(dir, i.ToString()), "x");
+            manager.ConfirmHealthy();
+            var cleanup = manager.CleanRetiredAsync();
+            // Exit as soon as the first deletion is visible. A fast filesystem may
+            // finish the tree before the observer runs, but must never leave pending.
+            while (!cleanup.IsCompleted && Directory.Exists(dir))
+            {
+                try { if (Directory.GetFiles(dir).Length < 257) break; }
+                catch (DirectoryNotFoundException) { break; }
+                Thread.Yield();
+            }
+            if (cleanup.IsCompleted) await cleanup;
+            Environment.Exit(77);
+        }
+        if (phase.StartsWith("kill-") || phase == "handoff" || phase == "inspect" || phase == "trace")
+        {
+            var ok = await manager.RestoreAsync();
+            if (phase == "trace")
+            {
+                var q = events.Single(e => e.Stage == "quarantined");
+                Expect(!ok && q.Sequence == 1 && q.Channel == "qa" && q.Platform == "test" &&
+                    q.StartupAttemptId == File.ReadAllText(Path.Combine(root, "attempt")) &&
+                    Guid.TryParseExact(q.OperationId, "N", out _));
+                return;
+            }
+            Expect(ok && Version() == "v1" && !Saw("quarantined"));
+            var id = manager.Active.StartupAttemptId;
+            if (phase == "handoff")
+            {
+                File.WriteAllText(Path.Combine(root, "attempt"), id);
+                Environment.Exit(77);
+            }
+            Expect(phase == "inspect");
+            manager.ConfirmHealthy();
+            var start = events.Single(e => e.Stage == "startup");
+            var good = events.Single(e => e.Stage == "healthy");
+            Expect(start.StartupAttemptId == id && good.StartupAttemptId == id &&
+                start.OperationId != good.OperationId && Guid.TryParseExact(id, "N", out _));
+            return;
+        }
+        if (phase.StartsWith("loss-"))
+        {
+            string initial = File.ReadAllText(selector);
+            if (phase.Contains("-poll-"))
+            {
+                Expect(await Update() == mode);
+                initial = File.ReadAllText(selector);
+                inspectBaseline = false;
+            }
+            try
+            {
+                if (phase.Contains("-cold-")) await manager.RestoreAsync();
+                else await Update();
+            }
+            catch (IOException) when (Saw("rollback-unavailable")) { }
+            Expect(revoked && manager.Active == null && File.ReadAllText(selector) == initial &&
+                Saw("rollback-unavailable") && !Saw("installed") && !Saw("queue-reused"));
+            return;
+        }
+        if (phase == "bad" || phase.StartsWith("bad-"))
+        {
+            Expect(await manager.RestoreAsync());
+            var id = manager.Active.StartupAttemptId;
+            Expect(await manager.ReportUnhealthyAndRollbackAsync(Guid.NewGuid().ToString("N"), "stale") ==
+                UpdateStatus.Declined && manager.Active != null);
+            if (phase == "bad-missing") File.Delete(PathOf(Read().previous, "table/x"));
+            if (phase == "bad-locked")
+            {
+                var journal = Path.Combine(root, "release-safety.json");
+                using var locked = new FileStream(journal, FileMode.Open, FileAccess.Read, FileShare.None);
+                try { await manager.ReportUnhealthyAndRollbackAsync(id, "first-screen"); }
+                catch (IOException) { }
+                Expect(manager.Active == null && File.Exists(journal + ".withdrawal"));
+                return;
+            }
+            var expected = phase is "bad-missing" or "bad-first" ?
+                UpdateStatus.NoUsableRelease : UpdateStatus.RestartRequired;
+            for (int i = 0; i < 2; ++i)
+                Expect(await manager.ReportUnhealthyAndRollbackAsync(id, "first-screen") == expected);
+            Expect(manager.Active == null && opened.Count == 1 && events.Count(e => e.Stage == "quarantined") == 1);
+            try { await manager.RestoreAsync(); throw new Exception("Reopened a rejected runtime"); }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        if (phase == "target" || phase == "again")
+        {
+            Task<UpdateStatus> Command() => manager.RollbackToAsync("v2", "v1", "incident-17");
+            if (phase == "again")
+            {
+                Expect(await manager.RestoreAsync() && Version() == "v1");
+                manager.ConfirmHealthy();
+                Expect(await Command() == UpdateStatus.Current && opened.Count == 1 &&
+                    await manager.RollbackToAsync("v1", "v2", "incident-17") == UpdateStatus.Declined);
+                return;
+            }
+            if (mode == "Immediate") Expect(await Update() == "Installed");
+            else Expect(await manager.RestoreAsync());
+            Expect(Version() == "v2" && await manager.RollbackToAsync("v3", "v1", "stale") == UpdateStatus.Declined);
+            var result = await Command();
+            Expect(mode == "Immediate" ? result == UpdateStatus.Installed : result.ToString() == mode);
+            if (mode == "Immediate") manager.ConfirmHealthy();
+            int count = opened.Count;
+            Expect(await Command() == (mode == "Immediate" ? UpdateStatus.Current : result) && opened.Count == count);
+            return;
+        }
+        if (phase == "rescue-required")
+        {
+            Expect(!await manager.RestoreAsync() && opened.Count == 0);
+            return;
+        }
         if (phase == "held-intent")
         {
             var path = Path.Combine(root, "release-safety.json");

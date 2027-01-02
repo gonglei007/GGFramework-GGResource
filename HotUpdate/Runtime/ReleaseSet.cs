@@ -81,12 +81,16 @@ namespace GGFramework.GGHotUpdate
     {
         public ReleasePointer active, previous, queued;
         public string queuedBy;
+        // Atomic with activation/queue changes. Empty on selectors written before preview.17.
+        public string[] rollbackCommands;
         public string checksum;
 
         // Detect a damaged but still syntactically valid pointer. This is not publisher authentication.
         internal string Checksum()
         {
             string text = $"{active.id}:{active.digest}:{previous?.id}:{previous?.digest}";
+            if (rollbackCommands != null)
+                foreach (var command in rollbackCommands) text += "|" + command;
             if (queued != null) text += $":{queued.id}:{queued.digest}:{queuedBy}";
             using var sha = SHA256.Create();
             return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(text)));
@@ -261,11 +265,14 @@ namespace GGFramework.GGHotUpdate
             }
         }
 
-        internal void Prune(ReleaseSelection keep)
+        internal void Prune(ReleaseSelection keep, CancellationToken token = default)
         {
             MarkCommitted(keep);
-            foreach (var item in Retired(keep, default))
+            foreach (var item in Retired(keep, token))
+            {
+                token.ThrowIfCancellationRequested();
                 Directory.Delete(Path.Combine(root, item.Id), true);
+            }
         }
 
         internal FileStream Acquire() => new FileStream(selection + ".writer", FileMode.OpenOrCreate,
@@ -321,6 +328,9 @@ namespace GGFramework.GGHotUpdate
             else if (!Valid(value.queued) || value.queued.id == value.active.id ||
                 !Guid.TryParseExact(value.queuedBy, "N", out _) || string.IsNullOrEmpty(value.checksum))
                 throw new InvalidDataException("Invalid queued selection");
+            if (value.rollbackCommands != null && value.rollbackCommands.Length > 0 &&
+                (string.IsNullOrEmpty(value.checksum) || value.rollbackCommands.Any(string.IsNullOrEmpty)))
+                throw new InvalidDataException("Invalid rollback receipts");
             // preview.2 wrote the same pointers without a checksum.
             if (!string.IsNullOrEmpty(value.checksum) && value.checksum != value.Checksum())
                 throw new InvalidDataException("Damaged set selection");

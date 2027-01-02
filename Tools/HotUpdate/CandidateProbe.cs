@@ -446,7 +446,11 @@ internal sealed class CandidateProbe : IDisposable
             bool expected = phase == "manager-offline";
             if (await manager.RestoreAsync() != expected || (manager.Active != null) != expected)
                 throw new Exception("Unexpected offline decision");
-            if (expected) manager.ConfirmHealthy();
+            if (expected)
+            {
+                manager.ConfirmHealthy();
+                if (File.Exists(Path.Combine(root, "maintenance"))) await manager.CleanRetiredAsync();
+            }
             return;
         }
         try

@@ -1,11 +1,11 @@
 {
   "name": "com.gonglei.ggframework.gghotupdate.editor",
-  "version": "0.1.0-preview.16",
+  "version": "0.1.0-preview.17",
   "displayName": "GGHotUpdate.Editor",
   "unity": "6000.7",
   "dependencies": {
     "com.unity.nuget.mono-cecil": "1.11.6",
     "com.unity.nuget.newtonsoft-json": "3.2.2",
-    "com.gonglei.ggframework.gghotupdate": "0.1.0-preview.16"
+    "com.gonglei.ggframework.gghotupdate": "0.1.0-preview.17"
   }
 }

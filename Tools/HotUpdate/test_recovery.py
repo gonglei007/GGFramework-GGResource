@@ -425,6 +425,77 @@ class ProcessRecoveryTests(unittest.TestCase):
                 self.manager("readiness-policy")
                 self.manager("readiness-promote")
 
+    def test_selector_mirror_and_host_handoff_accounting(self):
+        self.decision_fixture("Immediate")
+        for stage in ("selection-applied", "mirror-checked", "activated"):
+            for _ in range(2):
+                self.manager("readiness-kill-" + stage, 77)
+                state = json.loads((self.root / "release-safety.json").read_bytes())
+                self.assertFalse(state["pending"] or state["failures"] or "v1" in state["denied"])
+        self.manager("readiness-inspect")
+        self.manager("readiness-abandon")
+        for _ in range(2):
+            self.manager("readiness-maintenance-exit", 77)
+            state = json.loads((self.root / "release-safety.json").read_bytes())
+            self.assertFalse(state["pending"] or state["failures"])
+        for _ in range(2):
+            self.manager("readiness-handoff", 77)
+        self.manager("readiness-trace")
+
+    def test_v7_upgrade_preserves_health_and_floor(self):
+        self.decision_fixture("Immediate")
+        journal = self.root / "release-safety.json"
+        before = json.loads(journal.read_bytes())
+        record = {k: v for k, v in before.items() if k not in ("attemptId", "rejectedAttempt", "rejectedVersion")}
+        record.update(schema=7, checksum="")
+        record["checksum"] = hashlib.sha256(json.dumps(record, separators=(",", ":")).encode()).hexdigest()
+        journal.write_text(json.dumps(record))
+        self.manager("readiness-inspect")
+        after = json.loads(journal.read_bytes())
+        self.assertEqual(after["schema"], 8)
+        for k in ("healthy", "sequence", "fingerprint", "denied"):
+            self.assertEqual(after[k], before[k])
+
+    def test_final_rollback_policy_loss(self):
+        for mode in ("Immediate", "NextLaunch", "RestartRequired"):
+            for scope in ("old", "both"):
+                self.setUp()
+                self.decision_fixture(mode, queue=False)
+                self.manager("readiness-loss-stage-" + scope)
+                if mode != "Immediate":
+                    self.manager("readiness-loss-poll-old")
+                    self.manager("readiness-loss-cold-" + scope)
+
+    def test_business_failure_before_health_and_offline_recovery(self):
+        for mode in ("NextLaunch", "RestartRequired"):
+            for action in ("bad", "bad-interrupted", "bad-missing", "bad-first"):
+                self.setUp()
+                self.decision_fixture(mode, queue=False)
+                if action != "bad-first":
+                    self.manager("readiness-stage")
+                self.manager("readiness-" + action, 77 if action == "bad-interrupted" else 0)
+                state = json.loads((self.root / "release-safety.json").read_bytes())
+                self.assertEqual(state["healthy"], "v1")
+                self.assertFalse(state["pending"])
+                self.assertIn("v1" if action == "bad-first" else "v2", state["denied"])
+                self.manager("readiness-rescue-required" if action in ("bad-missing", "bad-first") else "readiness-inspect")
+
+    def test_business_failure_replays_locked_primary_on_restart(self):
+        self.decision_fixture("NextLaunch", queue=False)
+        self.manager("readiness-stage")
+        self.manager("readiness-bad-locked")
+        self.manager("readiness-inspect")
+        self.assertIn("v2", json.loads((self.root / "release-safety.json").read_bytes())["denied"])
+
+    def test_targeted_rollback_retries_in_all_modes(self):
+        for mode in ("Immediate", "NextLaunch", "RestartRequired"):
+            self.setUp()
+            self.decision_fixture(mode, queue=False)
+            if mode != "Immediate":
+                self.manager("readiness-stage")
+            self.manager("readiness-target")
+            self.manager("readiness-again")
+
     def test_kills_during_commit_verification_do_not_charge_candidate(self):
         self.decision_fixture("Immediate")
         for _ in range(3):
@@ -440,6 +511,7 @@ class ProcessRecoveryTests(unittest.TestCase):
         result = measure(self, 16, 2)
         self.assertEqual(result["promote"]["expected"], "v3")
         self.assertEqual(result["rollback"]["expected"], "v2")
+        self.assertGreaterEqual(result["rollback"]["maintenanceMs"], 0)
         self.assertEqual(result["poll"]["hashed"], 32)
         self.assertEqual(result["poll"]["reused"], 64)
         state = json.loads((self.root / "release-selection.json").read_bytes())
@@ -722,7 +794,7 @@ class ProcessRecoveryTests(unittest.TestCase):
         result = json.loads(journal.read_bytes())
         self.assertEqual(result["healthy"], "v1")
         self.assertEqual(set(result["denied"]), {"old", "v2"})
-        self.assertEqual(result["schema"], 7)
+        self.assertEqual(result["schema"], 8)
 
     def interrupted(self, stage):
         _, key = self.create_policy()
@@ -847,7 +919,7 @@ class ProcessRecoveryTests(unittest.TestCase):
         keys.write_text(json.dumps(dict(json.loads(keys.read_bytes()), minimumSequence=2)))
         self.manager("offline")
 
-    def test_retired_installation_survives_until_confirmed_restore(self):
+    def test_retired_installation_survives_until_explicit_maintenance(self):
         _, key = self.create_policy()
         selector = self.root / "release-selection.json"
         for n in [1, 2, 3]:
@@ -856,6 +928,9 @@ class ProcessRecoveryTests(unittest.TestCase):
             if n == 1:
                 original = self.root / json.loads(selector.read_bytes())["active"]["id"]
         self.assertTrue(original.is_dir())
+        self.manager("offline")
+        self.assertTrue(original.exists())
+        (self.root / "maintenance").touch()
         self.manager("offline")
         self.assertFalse(original.exists())
 

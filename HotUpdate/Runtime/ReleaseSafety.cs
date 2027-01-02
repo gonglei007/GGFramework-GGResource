@@ -52,6 +52,9 @@ namespace GGFramework.GGHotUpdate
     {
         public string Stage { get; }
         public string OperationId { get; internal set; }
+        public string StartupAttemptId { get; internal set; }
+        public string Channel { get; internal set; }
+        public string Platform { get; internal set; }
         public long Sequence { get; internal set; }
         public string Role { get; internal set; }
         public long VerificationMilliseconds { get; internal set; }
@@ -105,12 +108,26 @@ namespace GGFramework.GGHotUpdate
         }
 
         [Serializable]
-        private sealed class Journal : LegacyJournal
+        private class JournalV7 : LegacyJournal
         {
             public int schema;
             public Failure[] failures;
             public string priorHealthy;
         }
+
+        [Serializable]
+        private sealed class Journal : JournalV7
+        {
+            public string attemptId, rejectedAttempt, rejectedVersion;
+        }
+
+        internal string Channel => policy.channel;
+        internal string Platform => policy.platform;
+        internal string PendingId => state.attemptId;
+        internal string RejectedAttempt => state.rejectedAttempt;
+        internal string RejectedVersion => state.rejectedVersion;
+        private string recoveredFailure;
+        internal string RecoveredAttempt { get; private set; }
 
         // A verified withdrawal takes effect before either write. A second copy survives
         // a locked primary journal or termination between the two atomic replacements.
@@ -149,7 +166,7 @@ namespace GGFramework.GGHotUpdate
                     File.Exists(Path.Combine(root, "release-selection.json.bak")))
                     throw new InvalidDataException("Missing safety journal. Use a separate root for protected releases.");
                 Save(new Journal { channel = policy.channel, platform = policy.platform,
-                    schema = 7, failures = Array.Empty<Failure>() });
+                    schema = 8, failures = Array.Empty<Failure>() });
                 return;
             }
             state = Decode(text);
@@ -169,11 +186,22 @@ namespace GGFramework.GGHotUpdate
             {
                 var next = Copy();
                 string failed = state.pending;
+                string attemptId = state.attemptId;
                 Record(next, failed, state.attempts);
                 ClearPending(next);
                 Save(next);
-                if (Blocked(failed)) report("quarantined", failed, "unconfirmed-starts");
+                if (Blocked(failed))
+                {
+                    recoveredFailure = failed;
+                    RecoveredAttempt = string.IsNullOrEmpty(attemptId) ? null : attemptId;
+                }
             }
+        }
+
+        // Called only after the owning manager has its journal and operation context.
+        internal void ReportRecovery()
+        {
+            if (recoveredFailure != null) report("quarantined", recoveredFailure, "unconfirmed-starts");
         }
 
         private static string ReadOptional(string file)
@@ -199,7 +227,7 @@ namespace GGFramework.GGHotUpdate
             // Verify preview.6 in its original field order before adding any new fields.
             bool legacy = value.schema == 0;
             if (string.IsNullOrEmpty(expected) || expected != Checksum(legacy ?
-                JsonUtility.FromJson<LegacyJournal>(text) : value))
+                JsonUtility.FromJson<LegacyJournal>(text) : value.schema == 7 ? JsonUtility.FromJson<JournalV7>(text) : value))
                 throw new InvalidDataException("Corrupt safety journal");
             if (legacy)
             {
@@ -207,7 +235,13 @@ namespace GGFramework.GGHotUpdate
                 value.failures = Array.Empty<Failure>();
                 value.priorHealthy = "";
             }
-            if (value.schema != 7 || value.failures == null ||
+            if (value.schema == 7)
+            {
+                // Never import unsigned extension fields from an earlier schema.
+                value.attemptId = value.rejectedAttempt = value.rejectedVersion = "";
+                value.schema = 8;
+            }
+            if (value.schema != 8 || value.failures == null ||
                 value.failures.Any(f => f == null || string.IsNullOrEmpty(f.version) || f.count <= 0))
                 throw new InvalidDataException("Invalid startup history");
             value.checksum = expected;
@@ -288,7 +322,7 @@ namespace GGFramework.GGHotUpdate
                 next.failures = next.failures.Append(new Failure { version = version, count = count }).ToArray();
         }
 
-        internal Action<bool> Begin(string version)
+        internal Action<bool> Begin(string version, string attemptId = null)
         {
             EnsureDurable();
             Check(version);
@@ -296,8 +330,9 @@ namespace GGFramework.GGHotUpdate
             var next = Copy();
             next.attempts = checked(1 + (next.failures.FirstOrDefault(f => f.version == version)?.count ?? 0));
             next.pending = version;
+            next.attemptId = attemptId ?? Guid.NewGuid().ToString("N");
             Save(next);
-            report("startup", version, null);
+            if (attemptId == null) report("startup", version, null);
             return contentFailure =>
             {
                 if (!contentFailure || counted.Contains(version))
@@ -317,21 +352,35 @@ namespace GGFramework.GGHotUpdate
 
         // Begin covers the factory (including irreversible loads). Once it returns,
         // a kill during file IO is not evidence of a bad runtime. Re-arm the exact attempt
-        // before selection without another attempt, host callback or schema change.
-        internal Action PauseForVerification(string version)
+        // at the public API boundary, after selector, mirror and transfer maintenance.
+        internal void PauseForVerification(string version)
         {
             if (state.pending != version) throw new InvalidOperationException("Missing startup attempt");
-            var attempt = state;
             var idle = Copy();
             ClearPending(idle);
             Save(idle);
             report("commit-verifying", version, null);
-            return () => Save(attempt);
+        }
+
+        internal void RejectStartup(string version, string attemptId)
+        {
+            if (state.pending != version || state.attemptId != attemptId)
+                throw new InvalidOperationException("Stale startup failure");
+            var next = Copy();
+            Record(next, version, policy.failureLimit);
+            next.rejectedAttempt = attemptId;
+            next.rejectedVersion = version;
+            ClearPending(next);
+            // Reuse the two-copy denial fence. If the primary is locked, a new
+            // process must replay the intent before opening any runtime.
+            withdrawal = next;
+            EnsureDurable();
         }
 
         private static void ClearPending(Journal next)
         {
             next.pending = "";
+            next.attemptId = "";
             next.attempts = 0;
         }
 

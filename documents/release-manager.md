@@ -1,12 +1,12 @@
 # JSON 发布配置与 Release Manager
 
-**preview.16 预发布版**　[停发恢复、独立续签和提交验证](protected-release.md#preview16-投产检查)。核心、Editor 和所选适配器统一使用 0.1.0-preview.16。
+**preview.17 预发布版**　[启动交接、定向回退和清理](protected-release.md#preview17-接入检查)。核心、Editor 和所选适配器统一使用 0.1.0-preview.17。
 
-[preview.16 的运行时选择与发布配置](runtime-adapters.md)。HybridCLR 配置需要补齐 hybrid 契约并由主包生成 host。旧的无绑定配置沿用原行为。
+[preview.17 的运行时选择与发布配置](runtime-adapters.md)。HybridCLR 配置需要补齐 hybrid 契约并由主包生成 host。旧的无绑定配置沿用原行为。
 
 请同时安装 GGResource 的 [HotUpdate.Editor 和运行时 preview.10](hot-update.md#upm-安装与版本兼容)。旧的 `hotupdate-editor-v0.1.0-preview.8` 标签没有这个窗口。编辑器包增加 Unity Newtonsoft JSON 3.2.2 依赖，运行时协议和旧单组 `ReleasePublisher.Build -ggRelease` 入口保持不变。
 
-preview.16 请同时更新运行时和编辑器包。正式环境使用受保护发布工具。创建新契约时必须另选独立的发布前缀，旧契约的历史检查点不能用新主包覆盖。操作说明见[升级前检查](protected-release.md#preview13-升级前检查)。
+preview.17 请同时更新运行时和编辑器包。正式环境使用受保护发布工具。创建新契约时必须另选独立的发布前缀，旧契约的历史检查点不能用新主包覆盖。操作说明见[升级前检查](protected-release.md#preview13-升级前检查)。
 
 ## 第一次发布
 

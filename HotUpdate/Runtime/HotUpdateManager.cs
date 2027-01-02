@@ -16,6 +16,7 @@ namespace GGFramework.GGHotUpdate
     {
         public ReleaseView Files { get; }
         public T Runtime { get; }
+        public string StartupAttemptId { get; internal set; }
         internal ActiveRelease(ReleaseView files, T runtime) { Files = files; Runtime = runtime; }
     }
 
@@ -59,10 +60,19 @@ namespace GGFramework.GGHotUpdate
         }
 
         private string operationId;
+        private string attemptContext;
+        private ActiveRelease<T> handoff;
+        private bool restartOnly;
+        // Optional monotonic host revision for policies that can change during evaluation.
+        public Func<long> AuthorizationRevision { get; set; }
 
         private void Emit(ReleaseEvent data)
         {
             data.OperationId = operationId;
+            data.Channel = safety?.Channel;
+            data.Platform = safety?.Platform;
+            if (data.Stage == "startup") attemptContext = safety.PendingId;
+            data.StartupAttemptId = attemptContext ?? Active?.StartupAttemptId;
             data.Sequence = safety?.Sequence ?? 0;
             try { observer?.Invoke(data); }
             catch (Exception error) { LastObserverError = error; }
@@ -127,7 +137,11 @@ namespace GGFramework.GGHotUpdate
                 if (protection != null)
                 {
                     store.RequireBinding(binding);
+                    operationId = Guid.NewGuid().ToString("N");
                     safety = new ReleaseSafety(store.Root, protection, Report, binding);
+                    attemptContext = safety.RecoveredAttempt;
+                    safety.ReportRecovery();
+                    attemptContext = null;
                 }
                 else if (File.Exists(ReleaseSafety.PathFor(store.Root)) || File.Exists(ReleaseSafety.PathFor(store.Root) + ".withdrawal"))
                     throw new InvalidOperationException("Cannot open a protected release root without its policy");
@@ -135,19 +149,69 @@ namespace GGFramework.GGHotUpdate
             catch { lease.Dispose(); throw; }
         }
 
-        private void Enter()
+        private void Enter(bool recovery = false)
         {
             if (disposed) throw new ObjectDisposedException(nameof(HotUpdateManager<T>));
             if (busy) throw new InvalidOperationException("A release operation is already in progress");
             operationId = Guid.NewGuid().ToString("N");
+            if (restartOnly && !recovery) throw new InvalidOperationException("Restart after rejecting this runtime");
+            attemptContext = null;
             busy = true;
+        }
+
+        // No yield, observer or housekeeping after arming the host's startup attempt.
+        private void Exit()
+        {
+            var owner = handoff;
+            handoff = null;
+            try
+            {
+                if (owner != null && ReferenceEquals(owner, Active))
+                    safety.Begin(owner.Files.Version, owner.StartupAttemptId);
+            }
+            catch (Exception error)
+            {
+                PersistenceError = error;
+                Active = null;
+                Close(owner.Runtime);
+                throw;
+            }
+            finally { busy = false; }
+        }
+
+        private void Standby()
+        {
+            if (Active == null) return;
+            if (handoff == Active) Report("standby", Active.Files.Version);
+            else if (safety.Suspend(Active.Files.Version)) handoff = Active;
+        }
+
+        // Schedule at an idle point after confirmation. The writer lease and busy guard
+        // cover enumeration and deletion, including both durable selector copies.
+        public async Task CleanRetiredAsync(CancellationToken token = default)
+        {
+            Enter();
+            try
+            {
+                if (Active == null || IsMemoryOnly || PersistenceError != null ||
+                    safety != null && (!string.IsNullOrEmpty(safety.PendingId) || !safety.Healthy(Active.Files.Version)))
+                    throw new InvalidOperationException("Expected a confirmed durable selection");
+                await Task.Run(() => store.Prune(selection, token), token);
+                Report("maintenance-complete", Active.Files.Version);
+            }
+            catch (Exception error) when (ReleaseSetStore.IsStorageError(error))
+            {
+                LastCleanupError = error;
+                throw;
+            }
+            finally { busy = false; }
         }
 
         public async Task<bool> RestoreAsync(CancellationToken token = default)
         {
             Enter();
             try { return await RestoreCore(token); }
-            finally { busy = false; }
+            finally { Exit(); }
         }
 
         private ReleaseSelection ReadSelection(out Commit commit)
@@ -331,7 +395,7 @@ namespace GGFramework.GGHotUpdate
                     new ReleaseSetStore.PollCache { PointerId = previous.id, Proof = saved };
                 rollbackCache = null;
                 var data = await Task.Run(() => Verify(previous, token, saved, cache, local), token);
-                if (version == candidate || !safety.Healthy(version) || !Authorized(data.release))
+                if (version == candidate || !safety.Healthy(version) || !BaselineAuthorized(data.release))
                     throw new InvalidDataException("Unconfirmed or ineligible rollback version");
                 binding?.Preflight(new ReleaseView(store.PathFor(previous), data.release));
                 CheckWindow(data);
@@ -345,6 +409,41 @@ namespace GGFramework.GGHotUpdate
                 Unavailable("active", version, ReleaseSetStore.IsStorageError(error) ? "storage" : "invalid");
                 throw new RollbackUnavailableException(error);
             }
+        }
+
+        private bool BaselineAuthorized(ReleaseSet release)
+        {
+            if (Authorized(release)) return true;
+            if (Active?.Files.Version == release.version)
+            {
+                var stale = Active;
+                Active = null;
+                Close(stale.Runtime);
+                Report("runtime-stopped", release.version, "policy");
+            }
+            return false;
+        }
+
+        // Preflight, IO and progress callbacks are complete. Host predicates must be
+        // pure, or supply a monotonic revision if their snapshot can change mid-call.
+        private bool FinalDecision(ReleaseCatalog target, ReleaseCatalog baseline)
+        {
+            long? revision = AuthorizationRevision?.Invoke();
+            bool allowed = Authorized(target.release);
+            bool eligible = baseline == null || BaselineAuthorized(baseline.release);
+            if (!eligible || revision != AuthorizationRevision?.Invoke())
+            {
+                Unavailable("active", baseline?.release.version, "policy");
+                throw new RollbackUnavailableException(new UnauthorizedAccessException("Rollback policy changed"));
+            }
+            try { CheckWindow(baseline); }
+            catch (InvalidDataException error)
+            {
+                Unavailable("active", baseline.release.version, "window");
+                throw new RollbackUnavailableException(error);
+            }
+            CheckExpiry(target);
+            return allowed;
         }
 
         private void CheckWindow(ReleaseCatalog data)
@@ -530,12 +629,22 @@ namespace GGFramework.GGHotUpdate
 
         // A queued pointer shares the selector's atomic rename and mirror. Active
         // and previous stay untouched, including when the write is interrupted.
-        private void SaveQueue(ReleasePointer next, CancellationToken token)
+        private string[] Commands(string command) => command == null ? selection?.rollbackCommands :
+            (selection.rollbackCommands ?? Array.Empty<string>()).Append(command).ToArray();
+
+        private bool SaveQueue(ReleasePointer next, CancellationToken token, ReleaseCatalog target = null,
+            ReleaseCatalog baseline = null, string command = null)
         {
             var value = new ReleaseSelection { active = selection.active, previous = selection.previous,
-                queued = next, queuedBy = next == null ? null : RuntimeBinding.Launch };
+                queued = next, queuedBy = next == null ? null : RuntimeBinding.Launch, rollbackCommands = Commands(command) };
             var temp = store.PrepareSelection(value);
-            try { token.ThrowIfCancellationRequested(); store.Select(temp); }
+            try
+            {
+                if (target != null && !FinalDecision(target, baseline)) return false;
+                if (command != null) CheckWindow(target);
+                token.ThrowIfCancellationRequested();
+                store.Select(temp);
+            }
             finally { if (File.Exists(temp)) File.Delete(temp); }
             inspectedQueue = null;
             pollCache = rollbackCache = null;
@@ -548,11 +657,12 @@ namespace GGFramework.GGHotUpdate
                 try { store.RetireQueued(retired, value); }
                 catch (Exception error) { LastCleanupError = error; }
             }
+            return true;
         }
 
-        private async Task<UpdateStatus> Queue(ReleasePointer next, CancellationToken token)
+        private async Task<UpdateStatus> Queue(ReleasePointer next, CancellationToken token, string command = null)
         {
-            if (IsMemoryOnly || Active == null || safety != null && !safety.Healthy(Active.Files.Version))
+            if (IsMemoryOnly || Active == null || command == null && safety != null && !safety.Healthy(Active.Files.Version))
                 throw new InvalidOperationException("Confirm a durable baseline before staging another version");
             var data = await Task.Run(() => Verify(next, token), token);
             bool forward = next.id != selection.previous?.id;
@@ -560,10 +670,8 @@ namespace GGFramework.GGHotUpdate
                 throw new InvalidDataException("Staging requires a current offer");
             if (!Authorized(data.release)) throw new InvalidDataException("Unexpected runtime or authorization");
             binding.Preflight(new ReleaseView(store.PathFor(next), data.release));
-            if (forward) await EnsureRollback(selection.active, data.release.version, token, final: true);
-            if (!Authorized(data.release)) return UpdateStatus.Declined;
-            CheckExpiry(data);
-            SaveQueue(next, token);
+            var rollback = forward ? await EnsureRollback(selection.active, data.release.version, token, final: true) : null;
+            if (!SaveQueue(next, token, data, rollback, command)) return UpdateStatus.Declined;
             Report("queued", data.release.version, binding.Mode.ToString());
             return binding.Mode == ActivationMode.NextLaunch ? UpdateStatus.NextLaunch : UpdateStatus.RestartRequired;
         }
@@ -577,6 +685,7 @@ namespace GGFramework.GGHotUpdate
                 if (!Delayed || safety?.NeedsOnline == true || selection?.previous == null)
                     return UpdateStatus.Declined;
                 var result = await Queue(selection.previous, token);
+                if (result == UpdateStatus.Declined) return result;
                 RollbackSuperseded = false;
                 Report("rollback-queued", Active.Files.Version, "subject-to-online-decision");
                 return result;
@@ -594,6 +703,122 @@ namespace GGFramework.GGHotUpdate
             finally { busy = false; }
         }
 
+        // Explicit business failure is bound to a specific startup, never to whichever
+        // version happens to be active when a late callback arrives.
+        public async Task<UpdateStatus> ReportUnhealthyAndRollbackAsync(string startupAttemptId, string reason,
+            CancellationToken token = default)
+        {
+            Enter(recovery: true);
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                if (!Guid.TryParseExact(startupAttemptId, "N", out _) || string.IsNullOrWhiteSpace(reason))
+                    throw new ArgumentException("Expected a startup attempt and failure reason");
+                if (safety == null || safety.NeedsOnline) return UpdateStatus.Declined;
+                safety.EnsureDurable();
+                if (startupAttemptId == safety.RejectedAttempt)
+                {
+                    if (!restartOnly) return UpdateStatus.Declined;
+                }
+                else
+                {
+                    if (Active == null || IsMemoryOnly || startupAttemptId != safety.PendingId ||
+                        startupAttemptId != Active.StartupAttemptId) return UpdateStatus.Declined;
+                    var failed = Active;
+                    attemptContext = startupAttemptId;
+                    // Persist the denial before examining a possibly busy/damaged rollback.
+                    // An interruption here must never re-enter the bad version.
+                    try { safety.RejectStartup(failed.Files.Version, startupAttemptId); }
+                    catch (Exception error) { PersistenceError = error; throw; }
+                    finally
+                    {
+                        restartOnly = true;
+                        Active = null;
+                        Close(failed.Runtime);
+                    }
+                    Report("quarantined", failed.Files.Version, "business-failure");
+                    Report("startup-rejected", failed.Files.Version, reason);
+                }
+                attemptContext = startupAttemptId;
+                if (selection.previous != null)
+                {
+                    try
+                    {
+                        var prior = await Task.Run(() => Verify(selection.previous, token), token);
+                        if (safety.Healthy(prior.release.version))
+                        {
+                            binding?.Preflight(new ReleaseView(store.PathFor(selection.previous), prior.release));
+                            CheckWindow(prior);
+                            if (FinalDecision(prior, null))
+                            {
+                                Report("recovery-ready", prior.release.version);
+                                return UpdateStatus.RestartRequired;
+                            }
+                        }
+                    }
+                    catch (Exception error) when (ReleaseSetStore.IsRecoverable(error)) { RecoveryError = error; }
+                }
+                Report("rescue-required", safety.RejectedVersion);
+                return UpdateStatus.NoUsableRelease;
+            }
+            finally { busy = false; }
+        }
+
+        // Unlike the legacy swap this command names the destination. Receipts travel
+        // with the atomic selector so retries cannot exchange the two versions again.
+        public async Task<UpdateStatus> RollbackToAsync(string expectedVersion, string targetVersion,
+            string operationId, CancellationToken token = default)
+        {
+            Enter();
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                ReleaseSet.Identifier(expectedVersion);
+                ReleaseSet.Identifier(targetVersion);
+                ReleaseSet.Identifier(operationId);
+                if (expectedVersion == targetVersion || operationId.Length > 128)
+                    throw new ArgumentException("Invalid rollback command");
+                if (safety == null || safety.NeedsOnline || Active == null || IsMemoryOnly)
+                    return UpdateStatus.Declined;
+                safety.EnsureDurable();
+                string command = operationId + ":" + expectedVersion + ":" + targetVersion;
+                var receipt = selection.rollbackCommands?.FirstOrDefault(
+                    c => c.StartsWith(operationId + ":", StringComparison.Ordinal));
+                if (receipt != null && receipt != command || !safety.Healthy(targetVersion))
+                    return UpdateStatus.Declined;
+                bool current = Active.Files.Version == targetVersion;
+                if (!current && Active.Files.Version != expectedVersion) return UpdateStatus.Declined;
+                var pointer = current ? selection.active : selection.previous;
+                if (pointer == null || current && HasQueuedRelease) return UpdateStatus.Declined;
+                var target = await Task.Run(() => Verify(pointer, token), token);
+                if (target.release.version != targetVersion) return UpdateStatus.Declined;
+                binding?.Preflight(new ReleaseView(store.PathFor(pointer), target.release));
+                CheckWindow(target);
+                if (!FinalDecision(target, null)) return UpdateStatus.Declined;
+                token.ThrowIfCancellationRequested();
+                if (current) return UpdateStatus.Current;
+                if (receipt != null)
+                {
+                    if (!Delayed || selection.queued?.id != pointer.id) return UpdateStatus.Declined;
+                    return binding.Mode == ActivationMode.NextLaunch ? UpdateStatus.NextLaunch : UpdateStatus.RestartRequired;
+                }
+                UpdateStatus result;
+                if (Delayed) result = await Queue(pointer, token, command);
+                else
+                {
+                    await Activate(pointer, selection.active, Commit.Required, token, command: command);
+                    result = UpdateStatus.Installed;
+                }
+                if (result != UpdateStatus.Declined)
+                {
+                    RollbackSuperseded = false;
+                    Report(Delayed ? "rollback-queued" : "rollback", targetVersion, operationId);
+                }
+                return result;
+            }
+            finally { Exit(); }
+        }
+
         public async Task<bool> RollbackAsync(CancellationToken token = default)
         {
             Enter();
@@ -609,7 +834,7 @@ namespace GGFramework.GGHotUpdate
                 Report("rollback", Active.Files.Version);
                 return true;
             }
-            finally { busy = false; }
+            finally { Exit(); }
         }
 
         // Explicit offline recovery from a host-supplied, read-only package tree.
@@ -669,7 +894,7 @@ namespace GGFramework.GGHotUpdate
                         catch (Exception error) { LastCleanupError = error; }
                 }
             }
-            finally { busy = false; }
+            finally { Exit(); }
         }
 
         public async Task<UpdateStatus> UpdateAsync(Uri endpoint, UpdateOptions options = null,
@@ -677,7 +902,6 @@ namespace GGFramework.GGHotUpdate
         {
             Enter();
             string attempted = null;
-            ActiveRelease<T> standby = null;
             var previousPolicy = updatePolicy;
             try
             {
@@ -690,7 +914,7 @@ namespace GGFramework.GGHotUpdate
                 queuedReadDeferred = false;
                 RollbackSuperseded = false;
                 if (safety == null) await RestoreCore(token);
-                else if (Active != null && safety.Suspend(Active.Files.Version)) standby = Active;
+                else Standby();
                 o.Progress?.Invoke("check", 0, 1);
                 UpdateClient.CheckOrigin(endpoint);
                 using var session = new ReleaseDownload(store.Root, endpoint, o, token);
@@ -746,8 +970,7 @@ namespace GGFramework.GGHotUpdate
                     if (rollbackDeferred != null) return UpdateStatus.RollbackUnavailable;
                     if (queuedReadDeferred && Active != null) return UpdateStatus.Declined;
                     if (HasQueuedRelease && !IsMemoryOnly && !eligible) SupersedeQueue(token);
-                    if (eligible && Active != null && safety.Suspend(Active.Files.Version))
-                        standby = Active;
+                    if (eligible) Standby();
                     if (!eligible || (safety.Blocked(release.version) && stable != null && Active == null))
                     {
                         Report("held", release.version, eligible ? "quarantined" : "rollout");
@@ -792,10 +1015,10 @@ namespace GGFramework.GGHotUpdate
                         {
                             var ready = await VerifyQueue(safety == null ? null : json, token, saved);
                             if (!Authorized(ready.release)) return UpdateStatus.Declined;
-                            if (selection.queued.id != selection.previous?.id)
-                                await EnsureRollback(selection.active, release.version, token, poll: true);
-                            if (!Authorized(ready.release)) return UpdateStatus.Declined;
-                            CheckExpiry(ready);
+                            var rollback = selection.queued.id != selection.previous?.id
+                                ? await EnsureRollback(selection.active, release.version, token, poll: true) : null;
+                            if (!FinalDecision(ready, rollback)) return UpdateStatus.Declined;
+                            token.ThrowIfCancellationRequested();
                             Report("queue-reused", release.version);
                             return binding.Mode == ActivationMode.NextLaunch ? UpdateStatus.NextLaunch : UpdateStatus.RestartRequired;
                         }
@@ -910,23 +1133,7 @@ namespace GGFramework.GGHotUpdate
                 Report("failed", attempted, error.GetType().Name);
                 throw;
             }
-            finally
-            {
-                try
-                {
-                    if (standby != null && ReferenceEquals(standby, Active))
-                    {
-                        try { safety.Begin(standby.Files.Version); }
-                        catch
-                        {
-                            Active = null;
-                            Close(standby.Runtime);
-                            throw;
-                        }
-                    }
-                }
-                finally { busy = false; }
-            }
+            finally { Exit(); }
         }
 
         private async Task Renew(ReleaseCatalog local, string json, CancellationToken token)
@@ -1002,7 +1209,7 @@ namespace GGFramework.GGHotUpdate
         }
 
         private async Task Activate(ReleasePointer next, ReleasePointer previous, Commit commit, CancellationToken token,
-            bool guard = false)
+            bool guard = false, string command = null)
         {
             token.ThrowIfCancellationRequested();
             if (binding?.RequiresRestart == true)
@@ -1010,6 +1217,9 @@ namespace GGFramework.GGHotUpdate
             var verification = System.Diagnostics.Stopwatch.StartNew();
             var catalog = await Task.Run(() => Verify(next, token), token);
             var initialMs = verification.ElapsedMilliseconds;
+            if (safety != null && !string.IsNullOrEmpty(safety.RejectedVersion) && next == selection.previous &&
+                !safety.Healthy(catalog.release.version) && Active == null)
+                throw new InvalidDataException("Recovery requires a confirmed rollback");
             bool forward = guard && selection.queued?.id == next.id;
             if (forward && safety != null && !catalog.currentOffer)
                 throw new InvalidDataException("Promotion requires a current offer");
@@ -1022,17 +1232,18 @@ namespace GGFramework.GGHotUpdate
             {
                 runtime = await prepare(view, token) ?? throw new InvalidDataException("Missing release runtime");
                 if (ReferenceEquals(runtime, Active?.Runtime)) throw new InvalidOperationException("Expected an isolated runtime");
-                var candidate = new ActiveRelease<T>(view, runtime);
-                var pointers = new ReleaseSelection { active = next, previous = previous };
+                var candidate = new ActiveRelease<T>(view, runtime) { StartupAttemptId = safety?.PendingId };
+                var pointers = new ReleaseSelection { active = next, previous = previous, rollbackCommands = Commands(command) };
                 if ((next == selection.active || queuedReadDeferred) && selection.queued != null &&
                     next.id != selection.queued.id)
                 {
                     pointers.queued = selection.queued;
                     pointers.queuedBy = selection.queuedBy;
                 }
-                var resume = safety?.PauseForVerification(view.Version);
+                safety?.PauseForVerification(view.Version);
                 verification.Restart();
-                await CommitAsync(candidate, pointers, commit, token, guard, resume, forward);
+                await CommitAsync(candidate, pointers, commit, token, guard, forward, command != null);
+                if (safety != null) handoff = candidate;
                 Emit(new ReleaseEvent("activation-check", view.Version, null) {
                     Role = forward ? "queued" : "selected", VerificationMilliseconds = initialMs,
                     CommitMilliseconds = verification.ElapsedMilliseconds,
@@ -1059,7 +1270,7 @@ namespace GGFramework.GGHotUpdate
         }
 
         private async Task CommitAsync(ActiveRelease<T> candidate, ReleaseSelection pointers,
-            Commit commit, CancellationToken token, bool guard = false, Action resume = null, bool forward = false)
+            Commit commit, CancellationToken token, bool guard = false, bool forward = false, bool targeted = false)
         {
             var old = Active;
             token.ThrowIfCancellationRequested();
@@ -1083,11 +1294,9 @@ namespace GGFramework.GGHotUpdate
                     throw new InvalidDataException("Promotion decision changed");
                 var baseline = guard ? await EnsureRollback(pointers.previous, candidate.Files.Version, token, final: true) : null;
                 token.ThrowIfCancellationRequested();
-                resume?.Invoke();
                 // The last host decision follows every await and baseline Preflight.
-                if (!Authorized(verified.release)) throw new UnauthorizedAccessException("Release authorization revoked");
-                CheckWindow(baseline);
-                CheckExpiry(verified);
+                if (!FinalDecision(verified, baseline)) throw new UnauthorizedAccessException("Release authorization revoked");
+                if (targeted) CheckWindow(verified);
                 token.ThrowIfCancellationRequested();
                 if (temp != null)
                 {
@@ -1111,17 +1320,17 @@ namespace GGFramework.GGHotUpdate
             CanRepairSelection = false;
             Active = candidate;
             if (!ReferenceEquals(candidate, old)) Close(old?.Runtime);
+            Report("selection-applied", candidate.Files.Version, memoryOnly ? "memory-only" : null);
             if (!IsMemoryOnly)
             {
                 try { PersistenceError = await Task.Run(() => store.Mirror(selection)); }
                 catch (Exception e) { PersistenceError = e; }
             }
-            // A previous commit may have stopped between the primary rename and pruning.
+            Report("mirror-checked", candidate.Files.Version, PersistenceError?.GetType().Name);
             if (!IsMemoryOnly && PersistenceError == null)
             {
-                // Do not remove retired installations based on an unconfirmed candidate.
-                // A later fully verified restore of a confirmed release completes cleanup.
-                bool defer = safety != null && !safety.Healthy(candidate.Files.Version);
+                // Protected roots prune only on explicit maintenance or an approved space plan.
+                bool defer = safety != null;
                 try
                 {
                     await Task.Run(() =>

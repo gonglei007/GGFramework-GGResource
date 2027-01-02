@@ -66,7 +66,18 @@ internal static class PollProbe
         {
             if (expected == "v3" && await manager.QueueRollbackAsync() != UpdateStatus.NextLaunch)
                 throw new Exception("Cannot queue rollback");
-            Console.WriteLine(JsonSerializer.Serialize(new { phase, expected, restoreMs,
+            // Count the retired v1 before scheduling maintenance. Keep its IO out of
+            // the startup timer, but publish the cost instead of hiding the work.
+            double? maintenanceMs = null;
+            if (phase == "benchmark-rollback")
+            {
+                if (Directory.EnumerateDirectories(root).Count(dir => File.Exists(Path.Combine(dir, ".gg-owned"))) != 3)
+                    throw new Exception("Unexpected pruning on startup");
+                watch.Restart();
+                await manager.CleanRetiredAsync();
+                maintenanceMs = watch.Elapsed.TotalMilliseconds;
+            }
+            Console.WriteLine(JsonSerializer.Serialize(new { phase, expected, restoreMs, maintenanceMs,
                 activation.VerificationMilliseconds, activation.CommitMilliseconds, activation.HashedFiles }));
             return;
         }
